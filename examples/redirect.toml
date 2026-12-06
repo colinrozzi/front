@@ -1,0 +1,12 @@
+# :80 for the same hosts: 308 to https, nothing else. No TLS block, no connect.
+name = "front-redirect"
+version = "0.1.0"
+package = "/var/lib/host/packages/front.wasm"
+initial_state = "start front.wisp\narg mode redirect\narg listen 0.0.0.0:80\narg routes 1\narg route-1 colinrozzi.com / 8080 public"
+[[handler]]
+type = "tcp"
+allowed_listen = ["0.0.0.0:80"]
+allowed_connect = []
+max_connections = 256
+[[handler]]
+type = "timer"

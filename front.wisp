@@ -1,0 +1,308 @@
+; front.wisp — the front of a host (colinrozzi/host PLAN.md step 3, experiment 0309,
+; doc/front-v0): routes each HTTP request by host and path to a local service port, from a
+; reviewed list. A package started by root, in one of two modes (arg mode):
+;   front     listens on arg listen with the tcp block's server_tls (auto_handshake), so every
+;             connection is TLS before the front sees a byte; proxies to 127.0.0.1:<port>
+;   redirect  listens on arg listen in plain HTTP and answers 308 to https://<host><path> for the
+;             routes' hosts, nothing else (one actor can't serve TLS and plain: server_tls is the
+;             whole tcp block's)
+; Every arg is required (a start file can't test for a missing one): mode, listen, routes (the
+; count, 1 to 24), and route-1 .. route-<routes>, each "HOST PREFIX PORT ACCESS [HEADER,...]". The longest
+; matching prefix of the request's host wins. ACCESS is public (v0: a private route refuses the
+; start until the login exists). Cookie and Authorization reach a service only if its route names
+; them; X-Forwarded-*, X-Real-IP, X-Front-* and Forwarded from the client never do, and the front
+; sets X-Forwarded-Proto, -For and -Host itself.
+; HTTP/1.1, one request per connection both ways (Connection: close), the response relayed as it
+; arrives (so SSE streams). Request bodies: Content-Length only, at most MAX-BODY. Every wait has a
+; deadline, swept each second by on-tick; every buffer a cap.
+(event-buffer 64)
+(tcp-set-write-timeout 10000)
+
+(define MAX-HEAD 16384)
+(define MAX-HEADERS 100)
+(define MAX-BODY 1048576)
+; deadlines, in ms on (now)'s u64 clock
+(define HEAD-MS 10000u64)        ; request line and headers, from the connection
+(define BODY-MS 30000u64)        ; the request body
+(define FIRST-BYTE-MS 30000u64)  ; the service's first response byte
+(define IDLE-MS 120000u64)       ; between response chunks (SSE sends a comment every 25 s)
+
+; ── text helpers ────────────────────────────────────────────────────────────
+(define not (lambda (b) (if b 0 1)))
+(define cat (lambda (xs) (if (null? xs) "" (string-append (car xs) (cat (cdr xs))))))
+(define map-list (lambda (f xs acc) (if (null? xs) acc (map-list f (cdr xs) (list-push acc (f (car xs)))))))
+(define num->str (lambda (n)
+  (if (< n 10) (substring "0123456789" n (+ n 1))
+    (string-append (num->str (/ n 10)) (num->str (- n (* 10 (/ n 10))))))))
+(define digits-from (lambda (s i acc)
+  (if (= i (string-len s)) acc
+    (let (d (- (s32 (string-ref s i)) 48))
+      (if (or (< d 0) (< 9 d)) -1 (digits-from s (+ i 1) (+ (* acc 10) d)))))))
+; a decimal of 1 to 9 digits, or -1
+(define str->num (lambda (s) (if (or (= (string-len s) 0) (< 9 (string-len s))) -1 (digits-from s 0 0))))
+(define has-prefix (lambda (s p)
+  (if (< (string-len s) (string-len p)) 0 (string=? (substring s 0 (string-len p)) p))))
+(define split-from (lambda (s b i acc)
+  (let (j (string-index s b i))
+    (let (end (if (< j 0) (string-len s) j))
+      (let (acc2 (if (< i end) (list-push acc (substring s i end)) acc))
+        (if (< j 0) acc2 (split-from s b (+ j 1) acc2)))))))
+(define b-space (string-ref " " 0))
+(define b-comma (string-ref "," 0))
+(define b-colon (string-ref ":" 0))
+; ASCII case folded
+(define fold (lambda (c) (if (and (< 64 c) (< c 91)) (+ c 32) c)))
+(define ci-from (lambda (a b i)
+  (if (= i (string-len a)) 1
+    (if (= (fold (s32 (string-ref a i))) (fold (s32 (string-ref b i)))) (ci-from a b (+ i 1)) 0))))
+(define ci=? (lambda (a b) (if (= (string-len a) (string-len b)) (ci-from a b 0) 0)))
+(define ci-prefix (lambda (s p) (if (< (string-len s) (string-len p)) 0 (ci=? (substring s 0 (string-len p)) p))))
+(define trim-from (lambda (s i) (if (and (< i (string-len s)) (= (s32 (string-ref s i)) 32)) (trim-from s (+ i 1)) i)))
+(define trim-to (lambda (s j) (if (and (< 0 j) (= (s32 (string-ref s (- j 1))) 32)) (trim-to s (- j 1)) j)))
+(define trim (lambda (s) (let (i (trim-from s 0)) (substring s i (trim-to s (string-len s))))))
+; bytes 0-31 and 127 other than tab: never in a header value or path the front passes on
+(define clean-from (lambda (s i)
+  (if (= i (string-len s)) 1
+    (let (c (s32 (string-ref s i)))
+      (if (or (= c 127) (and (< c 32) (not (= c 9)))) 0 (clean-from s (+ i 1)))))))
+(define clean? (lambda (s) (clean-from s 0)))
+
+; ── config ──────────────────────────────────────────────────────────────────
+(define MODE (start-arg "mode"))
+; CFG: 0 the routes, each (vector host prefix port pass-headers); 1 the config errors
+(define CFG (vector (list) (list)))
+(define HOSTS (hash-map))
+(define config-error (lambda (e) (begin (vector-set! CFG 1 (list-push (vector-ref CFG 1) e)) 0)))
+(define add-route (lambda (k text)
+  (let (w (split-from text b-space 0 (list)))
+    (if (or (< (length w) 4) (< 5 (length w))) (config-error (string-append k ": want HOST PREFIX PORT ACCESS [HEADERS]"))
+      (let (port (str->num (list-get w 2)))
+        (if (or (< port 1) (< 65535 port)) (config-error (string-append k ": bad port"))
+          (if (not (has-prefix (list-get w 1) "/")) (config-error (string-append k ": the prefix must start with /"))
+            (if (not (string=? (list-get w 3) "public"))
+              (config-error (string-append k ": only public routes until the login exists (v0)"))
+              (begin
+                (vector-set! CFG 0 (list-push (vector-ref CFG 0) (vector (list-get w 0) (list-get w 1) (num->str port)
+                  (if (= (length w) 5) (split-from (list-get w 4) b-comma 0 (list)) (list)))))
+                (map-set! HOSTS (list-get w 0) 1)
+                1)))))))))
+(define read-routes (lambda (i n)
+  (if (< n i) (length (vector-ref CFG 0))
+    (let (k (string-append "route-" (num->str i)))
+      (begin (add-route k (start-arg k)) (read-routes (+ i 1) n))))))
+
+; the route for host and path, the longest matching prefix: (list route), or (list) for none
+(define prefix-match (lambda (path p)
+  (if (string=? p "/") 1
+    (if (string=? path p) 1
+      (if (has-prefix path p)
+        (if (or (= (s32 (string-ref p (- (string-len p) 1))) 47) (= (s32 (string-ref path (string-len p))) 47)) 1 0)
+        0)))))
+(define best-from (lambda (rs host path best)
+  (if (null? rs) best
+    (let (r (car rs))
+      (best-from (cdr rs) host path
+        (if (and (string=? (vector-ref r 0) host) (prefix-match path (vector-ref r 1)))
+          (if (or (null? best) (< (string-len (vector-ref (car best) 1)) (string-len (vector-ref r 1)))) (list r) best)
+          best))))))
+(define route-for (lambda (host path) (best-from (vector-ref CFG 0) host path (list))))
+
+; ── responses ───────────────────────────────────────────────────────────────
+(define respond (lambda (status body extra)
+  (cat (list "HTTP/1.1 " status "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: "
+    (num->str (string-len body)) "\r\nCache-Control: no-store\r\nConnection: close\r\n" extra "\r\n" body))))
+; a fixed answer, never echoing the request, then close
+(define fail (lambda (cid status body) (begin (tcp-send cid (respond status body "")) (drop cid) status)))
+
+; ── connections ─────────────────────────────────────────────────────────────
+; client -> (vector phase buf deadline upstream body-left); phase 0 the head, 1 the body, 2 waiting
+; for the service's first byte, 3 relaying the response
+(define CL (hash-map))
+; upstream -> its client
+(define UP (hash-map))
+(define known? (lambda (cid) (match (map-get CL cid) ((some v) 1) ((none) 0))))
+; a known client's state (callers check known? first)
+(define st (lambda (cid) (match (map-get CL cid) ((some v) v) ((none) (vector 0 "" 0u64 "" 0)))))
+(define drop (lambda (cid)
+  (begin
+    (if (known? cid)
+      (let (u (vector-ref (st cid) 3))
+        (if (string=? u "") 0 (begin (map-delete! UP u) (tcp-close u))))
+      0)
+    (map-delete! CL cid)
+    (tcp-close cid)
+    "closed")))
+
+; what is wrong with header lines i.., or ""
+(define header-problem (lambda (lines i)
+  (if (= i (length lines)) ""
+    (let (l (list-get lines i))
+      (let (c (string-index l b-colon 0))
+        (if (< c 1) "a header line with no name"
+          (if (not (clean? (substring l (+ c 1) (string-len l)))) "a control byte in a header"
+            (header-problem lines (+ i 1)))))))))
+; checked header lines -> (list (name value) ...)
+(define parse-headers (lambda (lines i acc)
+  (if (= i (length lines)) acc
+    (let (l (list-get lines i))
+      (let (c (string-index l b-colon 0))
+        (parse-headers lines (+ i 1) (list-push acc (list (substring l 0 c) (trim (substring l (+ c 1) (string-len l)))))))))))
+(define header-get (lambda (hs name)
+  (if (null? hs) "" (if (ci=? (car (car hs)) name) (car (cdr (car hs))) (header-get (cdr hs) name)))))
+(define header-count (lambda (hs name n)
+  (if (null? hs) n (header-count (cdr hs) name (if (ci=? (car (car hs)) name) (+ n 1) n)))))
+
+; what a service never gets from the client: hop-by-hop, forwarding claims, the front's own
+(define never-pass (lambda (name)
+  (or (ci=? name "connection") (or (ci=? name "keep-alive") (or (ci=? name "proxy-connection")
+  (or (ci=? name "te") (or (ci=? name "trailer") (or (ci=? name "upgrade") (or (ci=? name "host")
+  (or (ci=? name "content-length") (or (ci=? name "forwarded") (or (ci=? name "x-real-ip")
+  (or (ci-prefix name "x-forwarded-") (or (ci-prefix name "x-front-") (ci-prefix name "proxy-")))))))))))))))
+(define named (lambda (xs name) (if (null? xs) 0 (if (ci=? (car xs) name) 1 (named (cdr xs) name)))))
+(define pass? (lambda (route name)
+  (if (never-pass name) 0
+    (if (or (ci=? name "cookie") (ci=? name "authorization")) (named (vector-ref route 3) name) 1))))
+(define kept (lambda (route hs acc)
+  (if (null? hs) acc
+    (kept route (cdr hs)
+      (if (pass? route (car (car hs))) (list-push acc (cat (list (car (car hs)) ": " (car (cdr (car hs))) "\r\n"))) acc)))))
+
+; the host without a port, lower case kept as sent (routes name hosts as browsers send them)
+(define host-of (lambda (h) (let (c (string-index h b-colon 0)) (if (< c 0) h (substring h 0 c)))))
+; a path the front will route: /, no NUL or control byte, no "..", "//", "%2f" or backslash
+(define good-path (lambda (p)
+  (and (has-prefix p "/")
+    (and (clean? p)
+      (and (< (string-index p "..") 0)
+        (and (< (string-index p "//") 0)
+          (and (< (string-index p "\\") 0)
+            (and (< (string-index p "%2f") 0) (< (string-index p "%2F") 0)))))))))
+
+; a whole head in s (up to but not including the blank line): answer or start forwarding
+(define handle-head (lambda (cid s head rest)
+  (let (lines (split-from head (string-ref "\n" 0) 0 (list)))
+    (let (lines (map-list (lambda (l) (if (and (< 0 (string-len l)) (= (s32 (string-ref l (- (string-len l) 1))) 13)) (substring l 0 (- (string-len l) 1)) l)) lines (list)))
+      (let (rl (split-from (car lines) b-space 0 (list)))
+        (if (or (not (= (length rl) 3)) (not (or (string=? (list-get rl 2) "HTTP/1.1") (string=? (list-get rl 2) "HTTP/1.0"))))
+          (fail cid "400 Bad Request" "bad request line\n")
+          (if (< MAX-HEADERS (- (length lines) 1)) (fail cid "431 Request Header Fields Too Large" "too many headers\n")
+            (let (problem (header-problem lines 1))
+              (if (not (string=? problem "")) (fail cid "400 Bad Request" (string-append problem "\n"))
+                (let (hs (parse-headers lines 1 (list)))
+                (if (not (= (header-count hs "host" 0) 1)) (fail cid "400 Bad Request" "one Host header, please\n")
+                  (let (host (host-of (header-get hs "host")))
+                  (let (target (list-get rl 1))
+                    (if (string=? MODE "redirect")
+                      (if (= (match (map-get HOSTS host) ((some x) 1) ((none) 0)) 0)
+                        (fail cid "421 Misdirected Request" "not a host served here\n")
+                        (if (not (good-path target)) (fail cid "400 Bad Request" "bad path\n")
+                          (begin
+                            (tcp-send cid (respond "308 Permanent Redirect" ""
+                              (cat (list "Location: https://" host target "\r\n"))))
+                            (drop cid) "redirected")))
+                      (forward cid s hs host target (list-get rl 0) rest)))))))))))))))
+
+(define forward (lambda (cid s hs host target method rest)
+  (if (= (match (map-get HOSTS host) ((some x) 1) ((none) 0)) 0) (fail cid "421 Misdirected Request" "not a host served here\n")
+    (if (not (good-path target)) (fail cid "400 Bad Request" "bad path\n")
+      (let (found (route-for host (let (q (string-index target (string-ref "?" 0) 0)) (if (< q 0) target (substring target 0 q)))))
+        (if (null? found) (fail cid "404 Not Found" "not found\n")
+          (let (route (car found))
+          (if (not (string=? (header-get hs "transfer-encoding") "")) (fail cid "411 Length Required" "chunked request bodies are not taken; send Content-Length\n")
+            (let (cl (if (string=? (header-get hs "content-length") "") 0 (str->num (header-get hs "content-length"))))
+              (if (or (< cl 0) (< 1 (header-count hs "content-length" 0))) (fail cid "400 Bad Request" "bad Content-Length\n")
+                (if (< MAX-BODY cl) (fail cid "413 Content Too Large" "the body is too large\n")
+                  (match (tcp-connect (string-append "127.0.0.1:" (vector-ref route 2)))
+                    ((err e) (fail cid "502 Bad Gateway" "the service is not answering\n"))
+                    ((ok u)
+                      (let (peer (match (tcp-peer cid) ((ok p) (host-of p)) ((err e) "")))
+                        (begin
+                          (map-set! UP u cid)
+                          (tcp-set-active u "active")
+                          (tcp-send u (cat (list method " " target " HTTP/1.1\r\nHost: " host "\r\n"
+                            (cat (kept route hs (list)))
+                            (if (< 0 cl) (cat (list "Content-Length: " (num->str cl) "\r\n")) "")
+                            "X-Forwarded-Proto: https\r\nX-Forwarded-For: " peer "\r\nX-Forwarded-Host: " host
+                            "\r\nConnection: close\r\n\r\n")))
+                          (let (now-body (if (< cl (string-len rest)) (substring rest 0 cl) rest))
+                            (begin
+                              (if (< 0 (string-len now-body)) (tcp-send u now-body) 0)
+                              (let (left (- cl (string-len now-body)))
+                                (map-set! CL cid (vector (if (< 0 left) 1 2) "" (+ (now) (if (< 0 left) BODY-MS FIRST-BYTE-MS)) u left)))
+                              "forwarded")))))))))))))))))
+
+(define client-data (lambda (cid s data)
+  (let (phase (vector-ref s 0))
+    (if (= phase 0)
+      (let (buf (string-append (vector-ref s 1) (bytes->string data)))
+        (let (j (string-index buf "\r\n\r\n"))
+          (if (< j 0)
+            (if (< MAX-HEAD (string-len buf)) (fail cid "431 Request Header Fields Too Large" "the head is too large\n")
+              (begin (vector-set! s 1 buf) "head"))
+            (if (< MAX-HEAD j) (fail cid "431 Request Header Fields Too Large" "the head is too large\n")
+              (handle-head cid s (substring buf 0 j) (substring buf (+ j 4) (string-len buf)))))))
+      (if (= phase 1)
+        (let (left (vector-ref s 4))
+        (let (d (bytes->string data))
+          (let (part (if (< left (string-len d)) (substring d 0 left) d))
+            (begin
+              (tcp-send (vector-ref s 3) part)
+              (vector-set! s 4 (- left (string-len part)))
+              (if (= (vector-ref s 4) 0)
+                (begin (vector-set! s 0 2) (vector-set! s 2 (+ (now) FIRST-BYTE-MS)) "body sent")
+                "body")))))
+        "ignored: one request per connection")))))
+
+(define on-connection (lambda (cid)
+  (begin
+    (tcp-activate cid)
+    (tcp-set-active cid "active")
+    (map-set! CL cid (vector 0 "" (+ (now) HEAD-MS) "" 0))
+    "connected")))
+
+(define on-data (lambda (e)
+  (let (cid (car e))
+  (let (data (car (cdr e)))
+    (match (map-get UP cid)
+      ((some client)
+        ; the service's bytes, relayed as they come
+        (match (tcp-send client data)
+          ((err x) (drop client))
+          ((ok x)
+            (begin
+              (if (known? client)
+                (let (s (st client)) (begin (vector-set! s 0 3) (vector-set! s 2 (+ (now) IDLE-MS))))
+                0)
+              "relayed"))))
+      ((none)
+        (if (known? cid) (client-data cid (st cid) data) "dropped")))))))
+
+(define on-close (lambda (e)
+  (let (cid (car e))
+    (match (map-get UP cid)
+      ; the service closed: the response is whole
+      ((some client) (begin (map-delete! UP cid) (if (known? client) (vector-set! (st client) 3 "") 0) (drop client)))
+      ((none) (drop cid))))))
+
+; past a deadline: 408 while the request is still arriving, 504 while waiting for the service's
+; first byte, else just close (a response had begun)
+(define expire-one (lambda (cid t)
+  (if (not (known? cid)) 0
+    (let (s (st cid))
+      (if (not (< (vector-ref s 2) t)) 0
+        (if (< (vector-ref s 0) 2) (fail cid "408 Request Timeout" "the request took too long\n")
+          (if (= (vector-ref s 0) 2) (fail cid "504 Gateway Timeout" "the service took too long\n")
+            (drop cid))))))))
+(define expire (lambda (cids t)
+  (if (null? cids) "swept" (begin (expire-one (car cids) t) (expire (cdr cids) t)))))
+(define on-tick (lambda (name) (expire (map-keys CL) (now))))
+
+; start: the routes, then listen; any config error stops the start, naming every one
+(let (n (str->num (start-arg "routes")))
+  (if (or (< n 1) (< 24 n)) (error "routes is the number of routes, 1 to 24")
+    (begin
+      (read-routes 1 n)
+      (if (not (null? (vector-ref CFG 1))) (error (cat (map-list (lambda (e) (string-append e "; ")) (vector-ref CFG 1) (list))))
+        (if (not (or (string=? MODE "front") (string=? MODE "redirect"))) (error "mode is front or redirect")
+          (let (addr (start-arg "listen"))
+            (begin (set-interval "sweep" 1000) (tcp-listen addr))))))))
