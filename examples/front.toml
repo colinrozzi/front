@@ -1,0 +1,22 @@
+# The front as root would start it on server2 (a sketch for host's reviewed manifest, not used by
+# the tests). Every capability is explicit; the tcp block is all it has. The certificate is the one
+# NixOS security.acme keeps (one certificate for every host, extraDomainNames); root must hold the
+# same files, since a child may only name its spawner's.
+name = "front"
+version = "0.1.0"
+package = "/var/lib/host/packages/front.wasm"
+initial_state = "start front.wisp\narg mode front\narg listen 0.0.0.0:443\narg routes 1\narg route-1 colinrozzi.com / 8080 public"
+[[handler]]
+type = "tcp"
+allowed_listen = ["0.0.0.0:443"]
+allowed_connect = ["127.0.0.1:8080"]
+max_connections = 256
+idle_timeout_secs = 120
+connect_timeout_secs = 1
+[handler.server_tls]
+enabled = true
+cert = "/var/lib/acme/colinrozzi.com/cert.pem"
+key = "/var/lib/acme/colinrozzi.com/key.pem"
+auto_handshake = true
+[[handler]]
+type = "timer"

@@ -1,0 +1,40 @@
+# front's tests on every pull request and every push to main: tests/test-* with a pinned
+# theater-repl release, checked by size and sha256 before it runs (tags can move). pull_request
+# only (never pull_request_target), a read-only token and actions pinned by commit, as on field.
+name: tests
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+env:
+  # bundle and start args (v0.1.58+); v0.1.63 is what tests/test-front was written against
+  THEATER_REPL_VERSION: v0.1.63
+  THEATER_REPL_SHA256: 253d8acdfa32855d4db5c8dc3c1eb8d175eed3e47b3e69a1d3132ffc6debde0f
+  THEATER_REPL_SIZE: "36056504"
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: theater-repl, pinned
+        run: |
+          set -eu
+          url="https://github.com/colinrozzi/wisp/releases/download/$THEATER_REPL_VERSION/theater-repl-linux-x86_64"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/theater-repl" "$url"
+          size=$(stat -c %s "$RUNNER_TEMP/theater-repl")
+          [ "$size" = "$THEATER_REPL_SIZE" ] || { echo "theater-repl is $size bytes, not $THEATER_REPL_SIZE"; exit 1; }
+          echo "$THEATER_REPL_SHA256  $RUNNER_TEMP/theater-repl" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/theater-repl"
+          echo "THEATER_REPL=$RUNNER_TEMP/theater-repl" >> "$GITHUB_ENV"
+      - name: tests
+        run: |
+          set -u
+          failed=0
+          for t in tests/test-*; do
+            echo "::group::$t"; "$t" || failed=1; echo "::endgroup::"
+          done
+          exit $failed

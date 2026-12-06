@@ -1,0 +1,235 @@
+#!/usr/bin/env bash
+# tests/test-front — front.wisp as a bundled package in a throwaway daemon (never :7777), with a
+# test certificate and stub services on loopback ports:
+#   - routing: longest prefix, unknown host (421), no route (404), bad paths (400)
+#   - headers: Cookie and Authorization only where a route names them; X-Forwarded-*, X-Front-*,
+#     X-Real-IP and Forwarded from the client never; the front's own X-Forwarded-* set
+#   - a POST body reaches the service; chunked bodies are refused (411); too large (413)
+#   - SSE streams: the first event arrives before the service has finished
+#   - limits: a silent client gets 408 in about HEAD-MS; a big head 431; a silent service 504
+#   - the redirect mode: 308 to https for a served host, 421 otherwise, plain HTTP
+#   - a private route or a bad route refuses the start
+#   - a service with a full accept queue: 502 within connect_timeout_secs, and others are answered
+#     meanwhile (only with CONNECT_DEADLINE=1: needs theater #276 in the theater-repl, which no
+#     release has yet; without it the connect hangs and stalls the front, which is the point)
+#   - a 17th connection from one source gets 503
+#   THEATER_REPL=<a theater-repl with bundle> (v0.1.58+)  OPENSSL=<openssl> (default: via nix shell)
+set -u
+H=$(cd "$(dirname "$0")/.." && pwd); TR=${THEATER_REPL:-theater-repl}
+"$TR" bundle --help >/dev/null 2>&1 || { echo "test-front: skipped (this theater-repl has no bundle; v0.1.58+)"; exit 0; }
+OPENSSL=${OPENSSL:-}
+[ -n "$OPENSSL" ] || if command -v openssl >/dev/null; then OPENSSL=openssl; else OPENSSL="nix shell nixpkgs#openssl -c openssl"; fi
+free() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+T=$(mktemp -d); P=$(free); F=$(free); R=$(free); A=$(free); B=$(free); FULL=$(free)
+trap '"$TR" -p "$P" down >/dev/null 2>&1; kill $(jobs -p) 2>/dev/null; rm -rf "${T:?}"' EXIT
+mkdir -p "$T/root" "$T/pkg"
+cp "$H/front.wisp" "$T/pkg/"
+"$TR" bundle "$T/front" "$T/pkg" front.wisp >/dev/null || { echo "test-front: FAILED (bundle)"; exit 1; }
+$OPENSSL req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=front.test \
+  -addext "subjectAltName=DNS:front.test,DNS:other.test" -keyout "$T/key.pem" -out "$T/cert.pem" >/dev/null 2>&1 \
+  || { echo "test-front: FAILED (test certificate)"; exit 1; }
+
+# the stub services: A echoes what it got (headers and body) as JSON, with /sse streaming and
+# /slow never answering; B answers its own name
+python3 -I - "$A" "$B" > "$T/stubs.log" 2>&1 <<'PY' &
+import http.server, json, sys, threading, time
+class Echo(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def reply(self):
+        if self.path.startswith("/sse"):
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+            self.wfile.write(b"data: first\n\n"); self.wfile.flush(); time.sleep(2)
+            self.wfile.write(b"data: second\n\n"); self.wfile.flush(); return
+        if self.path.startswith("/slow"):
+            time.sleep(60); return
+        n = int(self.headers.get("Content-Length") or 0)
+        body = json.dumps({"path": self.path, "method": self.command,
+                           "headers": {k.lower(): v for k, v in self.headers.items()},
+                           "body": self.rfile.read(n).decode("latin-1")}).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    do_GET = do_POST = reply
+class Name(Echo):
+    def reply(self):
+        self.send_response(200); self.send_header("Content-Length", "1"); self.end_headers(); self.wfile.write(b"B")
+    do_GET = do_POST = reply
+for port, h in ((int(sys.argv[1]), Echo), (int(sys.argv[2]), Name)):
+    s = http.server.ThreadingHTTPServer(("127.0.0.1", port), h)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+time.sleep(3600)
+PY
+
+# the daemon holds the certificate, so a package it spawns may name the same files (narrow-only)
+printf '[filesystem]\nroot = "%s"\n[tcp.server_tls]\ncert = "%s"\nkey = "%s"\n' "$T/root" "$T/cert.pem" "$T/key.pem" > "$T/config.toml"
+"$TR" -p "$P" --config "$T/config.toml" serve > "$T/daemon.log" 2>&1 &
+for i in $(seq 1 40); do "$TR" -p "$P" list >/dev/null 2>&1 && break; sleep 0.25; done
+S=$("$TR" -p "$P" new boot)
+# the boot session takes each package's start report ("start ready <id>" or "start failed <id> <why>")
+"$TR" -p "$P" eval "$S" '(msg-register)' >/dev/null
+"$TR" -p "$P" eval "$S" '(define on-message (lambda (e) (bytes->string (car e))))' >/dev/null
+ME=$("$TR" -p "$P" eval "$S" '(self)' | tail -1 | tr -d '"')
+
+# manifest NAME MODE LISTEN TLS(0/1) ROUTES...: the package with explicit grants and nothing else
+manifest() {
+  local name=$1 mode=$2 listen=$3 tls=$4; shift 4
+  local args="start front.wisp\\nreport $ME\\narg mode $mode\\narg listen $listen\\narg routes $#" i=1
+  for r in "$@"; do args="$args\\narg route-$i $r"; i=$((i + 1)); done
+  {
+    printf 'name = "%s"\nversion = "0.1.0"\npackage = "%s"\ninitial_state = "%s"\n' "$name" "$T/front.wasm" "$args"
+    printf '[[handler]]\ntype = "tcp"\nallowed_listen = ["%s"]\nallowed_connect = ["127.0.0.1:%s", "127.0.0.1:%s", "127.0.0.1:%s"]\nmax_connections = 64\nconnect_timeout_secs = 1\n' "$listen" "$A" "$B" "$FULL"
+    [ "$tls" = 1 ] && printf '[handler.server_tls]\nenabled = true\ncert = "%s"\nkey = "%s"\nauto_handshake = true\n' "$T/cert.pem" "$T/key.pem"
+    printf '[[handler]]\ntype = "timer"\n'
+  } > "$T/$name.toml"
+}
+# spawn NAME: start the package, then wait for its start report; prints the report (or the spawn error)
+spawn() {
+  local r id i
+  r=$("$TR" -p "$P" eval "$S" "(spawn-actor \"$T/$1.toml\")" 2>&1 | tail -1)
+  id=$(printf '%s' "$r" | grep -oE '[0-9a-f]{8}-[0-9a-f-]{27}' | head -1)
+  [ -n "$id" ] || { echo "$r"; return; }
+  for i in $(seq 1 40); do
+    r=$("$TR" -p "$P" read "$S" --after 0 2>/dev/null | grep -E "start (ready|failed) $id" | tail -1)
+    [ -n "$r" ] && { echo "$r"; return; }; sleep 0.25
+  done
+  echo "no start report from $id"
+}
+ROUTES=("front.test / $A public" "front.test /b $B public" "front.test /pass $A public Cookie,Authorization" "other.test / $B public" "front.test /full $FULL public")
+manifest front front "127.0.0.1:$F" 1 "${ROUTES[@]}"; ST=$(spawn front)
+case "$ST" in *"start ready"*) ;; *) echo "test-front: FAILED (the front did not start: $ST)"; exit 1;; esac
+manifest redir redirect "127.0.0.1:$R" 0 "${ROUTES[@]}"; ST=$(spawn redir)
+case "$ST" in *"start ready"*) ;; *) echo "test-front: FAILED (the redirect did not start: $ST)"; exit 1;; esac
+manifest private front "127.0.0.1:$(free)" 1 "front.test / $A private"; PRIV=$(spawn private)
+manifest badport front "127.0.0.1:$(free)" 1 "front.test / 99999 public"; BAD=$(spawn badport)
+for i in $(seq 1 40); do ss -ltn | grep -q ":$F " && ss -ltn | grep -q ":$R " && break; sleep 0.25; done
+
+CONNECT_DEADLINE=${CONNECT_DEADLINE:-0} python3 -I - "$F" "$R" "$T/cert.pem" "$PRIV" "$BAD" "$FULL" <<'PY'
+import json, socket, ssl, sys, threading, time
+front, redir, cert, priv, bad, full = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], int(sys.argv[6])
+fails = []
+def check(name, cond, info=""):
+    print(("ok   " if cond else "FAIL ") + name + ("" if cond else f"  ({info!r})"[:300]))
+    if not cond: fails.append(name)
+ctx = ssl.create_default_context(cafile=cert)
+def conn(timeout=15):
+    # SNI is always front.test (the test certificate's name); the Host header is what routes
+    s = socket.create_connection(("127.0.0.1", front), timeout=timeout)
+    return ctx.wrap_socket(s, server_hostname="front.test")
+def read_all(s, until=None):
+    out = b""
+    try:
+        while True:
+            d = s.recv(65536)
+            if not d: break
+            out += d
+            if until and until in out: break
+    except (socket.timeout, ssl.SSLError, ConnectionError): pass
+    return out
+def req(raw, timeout=15):
+    s = conn(timeout); s.sendall(raw); r = read_all(s); s.close(); return r
+def status(r): return r.split(b"\r\n", 1)[0].decode("latin-1")
+def body(r): return r.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in r else b""
+def echo(r):
+    try: return json.loads(body(r))
+    except Exception: return {}
+def get(path, host="front.test", extra=""):
+    return req(f"GET {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n".encode())
+
+r = get("/hello?x=1")
+check("a request reaches its route's service, path and query as sent", echo(r).get("path") == "/hello?x=1", r[:200])
+check("the answer comes back whole", status(r) == "HTTP/1.1 200 OK", status(r))
+check("the longest prefix wins (/b goes to B)", body(get("/b/x")) == b"B", get("/b/x")[:200])
+check("a prefix matches only at a / (/bx goes to A)", echo(get("/bx")).get("path") == "/bx")
+check("a host's own routes (other.test goes to B)", body(get("/", "other.test")) == b"B")
+check("an unknown host gets 421", status(get("/", "nowhere.test")).startswith("HTTP/1.1 421"))
+for p in ["/a/../b", "//x", "/a%2fb", "/a\\b"]:
+    check(f"a bad path is refused: {p}", status(get(p)).startswith("HTTP/1.1 400"), status(get(p)))
+for name, raw in [("a space before the colon", b"Cookie : sid=x\r\n"), ("a tab in a name", b"Coo\tkie: x\r\n"),
+                  ("a folded line", b"X-A: 1\r\n  folded\r\n")]:
+    r = req(b"GET /h HTTP/1.1\r\nHost: front.test\r\n" + raw + b"\r\n")
+    check(f"a header name that isn't a token is refused: {name}", status(r).startswith("HTTP/1.1 400"), r[:120])
+for p in ["/b/%2e%2e/x", "/b/%2E%2e/x", "/b/.%2e/x", "/a%5cb", "/a%5Cb", "/a%00b"]:
+    check(f"an encoded dot, backslash or NUL in the path is refused: {p}", status(get(p)).startswith("HTTP/1.1 400"), status(get(p)))
+check("an encoded dot in the query is not", echo(get("/hello?x=%2e%2e")).get("path") == "/hello?x=%2e%2e")
+check("two Host headers are refused", status(req(b"GET / HTTP/1.1\r\nHost: front.test\r\nHost: other.test\r\n\r\n")).startswith("HTTP/1.1 400"))
+
+spoof = ("Cookie: sid=secret\r\nAuthorization: Bearer x\r\nX-Forwarded-For: 6.6.6.6\r\nX-Forwarded-Proto: http\r\n"
+         "X-Front-User: colin\r\nX-Real-IP: 6.6.6.6\r\nForwarded: for=6.6.6.6\r\nX-Kept: yes\r\n")
+h = echo(get("/h", extra=spoof)).get("headers", {})
+check("Cookie and Authorization are stripped where the route doesn't name them", "cookie" not in h and "authorization" not in h, h)
+check("the client's forwarding claims never pass", "x-front-user" not in h and "x-real-ip" not in h and "forwarded" not in h, h)
+check("the front sets X-Forwarded-For and -Proto itself", h.get("x-forwarded-for") == "127.0.0.1" and h.get("x-forwarded-proto") == "https", h)
+check("other headers pass", h.get("x-kept") == "yes", h)
+h = echo(get("/pass", extra=spoof)).get("headers", {})
+check("a route naming Cookie and Authorization gets them", h.get("cookie") == "sid=secret" and h.get("authorization") == "Bearer x", h)
+check("but still not the forwarding claims", "x-front-user" not in h and h.get("x-forwarded-for") == "127.0.0.1", h)
+
+r = req(b"POST /post HTTP/1.1\r\nHost: front.test\r\nContent-Length: 11\r\n\r\nhello\x00\xffbody")
+check("a POST body reaches the service, bytes as sent", echo(r).get("body") == "hello\x00\xffbody" and echo(r).get("method") == "POST", r[:300])
+s = conn(); s.sendall(b"POST /post HTTP/1.1\r\nHost: front.test\r\nContent-Length: 10\r\n\r\nhello"); time.sleep(0.5); s.sendall(b"world")
+check("a body in two writes reaches the service whole", echo(read_all(s)).get("body") == "helloworld"); s.close()
+check("a chunked body is refused (411)", status(req(b"POST / HTTP/1.1\r\nHost: front.test\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")).startswith("HTTP/1.1 411"))
+check("a body over the cap is refused (413)", status(req(b"POST / HTTP/1.1\r\nHost: front.test\r\nContent-Length: 2000000\r\n\r\n")).startswith("HTTP/1.1 413"))
+
+s = conn(); s.sendall(b"GET /sse HTTP/1.1\r\nHost: front.test\r\n\r\n"); t0 = time.time()
+first = read_all(s, until=b"data: first"); t1 = time.time() - t0
+check("SSE: the first event arrives before the service finishes", b"data: first" in first and t1 < 1.5, (t1, first[-80:]))
+rest = read_all(s); s.close()
+check("SSE: the rest follows", b"data: second" in rest, rest[-80:])
+
+big = b"GET / HTTP/1.1\r\nHost: front.test\r\nX-Big: " + b"a" * 20000 + b"\r\n\r\n"
+check("a head over 16 KiB gets 431", status(req(big)).startswith("HTTP/1.1 431"))
+many = b"GET / HTTP/1.1\r\nHost: front.test\r\n" + b"".join(b"X-%d: 1\r\n" % i for i in range(120)) + b"\r\n"
+check("over 100 headers gets 431", status(req(many)).startswith("HTTP/1.1 431"))
+s = conn(timeout=20); t0 = time.time(); r = read_all(s); t = time.time() - t0; s.close()
+check("a silent client gets 408 at the head deadline (10 s)", status(r).startswith("HTTP/1.1 408") and 9 < t < 13, (t, r[:80]))
+s = conn(timeout=45); s.sendall(b"GET /slow HTTP/1.1\r\nHost: front.test\r\n\r\n"); t0 = time.time(); r = read_all(s); t = time.time() - t0; s.close()
+check("a silent service gets 504 at the first-byte deadline (30 s)", status(r).startswith("HTTP/1.1 504") and 29 < t < 34, (t, r[:80]))
+
+# a service whose accept queue is full: connect gives up at connect_timeout_secs (1), and the
+# front answers other clients meanwhile (lux: no connect stalls the shared handler for long)
+import os
+if os.environ.get("CONNECT_DEADLINE") != "1":
+    print("skip a service with a full queue (CONNECT_DEADLINE=1 with a theater-repl that has theater #276)")
+else:
+  stuck = socket.socket(); stuck.bind(("127.0.0.1", full)); stuck.listen(0)
+  fill = []
+  for _ in range(4):
+      c = socket.socket(); c.setblocking(False)
+      try: c.connect(("127.0.0.1", full))
+      except BlockingIOError: pass
+      fill.append(c)
+  time.sleep(0.3)
+  got = {}
+  def stuck_client():
+      t0 = time.time(); got["stuck"] = (get("/full/x"), time.time() - t0)
+  th = threading.Thread(target=stuck_client); th.start(); time.sleep(0.2)
+  t0 = time.time(); r = get("/hello"); other = time.time() - t0
+  th.join(20)
+  r_stuck, t_stuck = got.get("stuck", (b"", 99))
+  check("a service with a full queue gets 502 within about a second", status(r_stuck).startswith("HTTP/1.1 502") and t_stuck < 3, (t_stuck, r_stuck[:80]))
+  check("another client is answered meanwhile", echo(r).get("path") == "/hello" and other < 3, (other, r[:80]))
+  for c in fill: c.close()
+  stuck.close()
+
+# per source: 16 connections at once, the 17th gets 503; released, a new one works
+held = [conn() for _ in range(16)]
+time.sleep(0.3)
+s = conn(); r = read_all(s); s.close()
+check("a 17th connection from one source gets 503", status(r).startswith("HTTP/1.1 503"), r[:80])
+for h in held: h.close()
+time.sleep(0.5)
+check("released, the source may connect again", echo(get("/again")).get("path") == "/again")
+
+def plain(raw):
+    s = socket.create_connection(("127.0.0.1", redir), timeout=10); s.sendall(raw); r = read_all(s); s.close(); return r
+r = plain(b"GET /x?y=1 HTTP/1.1\r\nHost: front.test\r\n\r\n")
+check("redirect: 308 to https, same host and path", status(r).startswith("HTTP/1.1 308") and b"Location: https://front.test/x?y=1\r\n" in r, r[:200])
+check("redirect: an unknown host gets 421, no Location", status(plain(b"GET / HTTP/1.1\r\nHost: evil.test\r\n\r\n")).startswith("HTTP/1.1 421"))
+check("redirect: nothing is proxied", b"path" not in plain(b"GET /hello HTTP/1.1\r\nHost: front.test\r\n\r\n"))
+
+check("a private route refuses the start (no login in v0)", "only public routes" in priv, priv)
+check("a bad route refuses the start, naming it", "route-1: bad port" in bad, bad)
+print("test-front: " + ("ok" if not fails else f"{len(fails)} FAILED"))
+sys.exit(1 if fails else 0)
+PY
