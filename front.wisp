@@ -21,6 +21,7 @@
 (define MAX-HEAD 16384)
 (define MAX-HEADERS 100)
 (define MAX-BODY 1048576)
+(define MAX-PER-SOURCE 16)    ; connections from one address (IPv6: one /64) at once
 ; deadlines, in ms on (now)'s u64 clock
 (define HEAD-MS 10000u64)        ; request line and headers, from the connection
 (define BODY-MS 30000u64)        ; the request body
@@ -115,32 +116,57 @@
 (define fail (lambda (cid status body) (begin (tcp-send cid (respond status body "")) (drop cid) status)))
 
 ; ── connections ─────────────────────────────────────────────────────────────
-; client -> (vector phase buf deadline upstream body-left); phase 0 the head, 1 the body, 2 waiting
-; for the service's first byte, 3 relaying the response
+; client -> (vector phase buf deadline upstream body-left source); phase 0 the head, 1 the body, 2
+; waiting for the service's first byte, 3 relaying the response
 (define CL (hash-map))
 ; upstream -> its client
 (define UP (hash-map))
 (define known? (lambda (cid) (match (map-get CL cid) ((some v) 1) ((none) 0))))
 ; a known client's state (callers check known? first)
-(define st (lambda (cid) (match (map-get CL cid) ((some v) v) ((none) (vector 0 "" 0u64 "" 0)))))
+(define st (lambda (cid) (match (map-get CL cid) ((some v) v) ((none) (vector 0 "" 0u64 "" 0 "")))))
+; source -> its open connections
+(define SRC (hash-map))
+(define src-count (lambda (k) (match (map-get SRC k) ((some n) n) ((none) 0))))
+(define src-release (lambda (k)
+  (let (n (src-count k)) (if (< n 2) (map-delete! SRC k) (map-set! SRC k (- n 1))))))
+; the address a connection comes from, IPv6 to its /64 (the first four groups as written)
+(define v6-prefix (lambda (a) (let (g (split-from a b-colon 0 (list)))
+  (if (< (length g) 4) a (cat (list (list-get g 0) ":" (list-get g 1) ":" (list-get g 2) ":" (list-get g 3) "::/64"))))))
+(define source-of (lambda (peer)
+  (if (has-prefix peer "[")
+    (let (e (string-index peer (string-ref "]" 0) 0)) (v6-prefix (substring peer 1 (if (< e 0) (string-len peer) e))))
+    (host-of peer))))
 (define drop (lambda (cid)
   (begin
     (if (known? cid)
-      (let (u (vector-ref (st cid) 3))
-        (if (string=? u "") 0 (begin (map-delete! UP u) (tcp-close u))))
+      (let (s (st cid))
+        (begin
+          (src-release (vector-ref s 5))
+          (let (u (vector-ref s 3))
+            (if (string=? u "") 0 (begin (map-delete! UP u) (tcp-close u))))))
       0)
     (map-delete! CL cid)
     (tcp-close cid)
     "closed")))
 
+; RFC 9110 tchar: a header name is 1+ of these and nothing else (no space, tab, CR or ":"), so
+; "Cookie " or "Host\r" can never slip past never-pass and be trimmed into a real one upstream
+(define TSYMBOLS "!#$%&'*+-.^_`|~")
+(define code-in (lambda (s c i) (if (= i (string-len s)) 0 (if (= (s32 (string-ref s i)) c) 1 (code-in s c (+ i 1))))))
+(define tchar? (lambda (c)
+  (or (and (< 47 c) (< c 58)) (or (and (< 64 c) (< c 91)) (or (and (< 96 c) (< c 123)) (code-in TSYMBOLS c 0))))))
+(define token-from (lambda (s i) (if (= i (string-len s)) 1 (if (tchar? (s32 (string-ref s i))) (token-from s (+ i 1)) 0))))
+(define token? (lambda (s) (if (= (string-len s) 0) 0 (token-from s 0))))
 ; what is wrong with header lines i.., or ""
 (define header-problem (lambda (lines i)
   (if (= i (length lines)) ""
     (let (l (list-get lines i))
-      (let (c (string-index l b-colon 0))
-        (if (< c 1) "a header line with no name"
-          (if (not (clean? (substring l (+ c 1) (string-len l)))) "a control byte in a header"
-            (header-problem lines (+ i 1)))))))))
+      (if (and (< 0 (string-len l)) (or (= (s32 (string-ref l 0)) 32) (= (s32 (string-ref l 0)) 9))) "a folded header line"
+        (let (c (string-index l b-colon 0))
+          (if (< c 1) "a header line with no name"
+            (if (not (token? (substring l 0 c))) "a header name that isn't a token"
+              (if (not (clean? (substring l (+ c 1) (string-len l)))) "a control byte in a header"
+                (header-problem lines (+ i 1)))))))))))
 ; checked header lines -> (list (name value) ...)
 (define parse-headers (lambda (lines i acc)
   (if (= i (length lines)) acc
@@ -170,13 +196,14 @@
 ; the host without a port, lower case kept as sent (routes name hosts as browsers send them)
 (define host-of (lambda (h) (let (c (string-index h b-colon 0)) (if (< c 0) h (substring h 0 c)))))
 ; a path the front will route: /, no NUL or control byte, no "..", "//", "%2f" or backslash
-(define good-path (lambda (p)
-  (and (has-prefix p "/")
-    (and (clean? p)
-      (and (< (string-index p "..") 0)
-        (and (< (string-index p "//") 0)
-          (and (< (string-index p "\\") 0)
-            (and (< (string-index p "%2f") 0) (< (string-index p "%2F") 0)))))))))
+; the path part of a target (before any ?)
+(define path-of (lambda (t) (let (q (string-index t (string-ref "?" 0) 0)) (if (< q 0) t (substring t 0 q)))))
+; none of these in the path: routing matches the raw path but a service decodes it, so an encoded
+; dot, slash, backslash or NUL could route as one path and arrive as another (lux)
+(define no-sub (lambda (p subs) (if (null? subs) 1 (if (< -1 (string-index p (car subs))) 0 (no-sub p (cdr subs))))))
+(define BAD-PARTS (list ".." "//" "\\" "%2f" "%2F" "%2e" "%2E" "%5c" "%5C" "%00"))
+(define good-path (lambda (target)
+  (and (has-prefix target "/") (and (clean? target) (no-sub (path-of target) BAD-PARTS)))))
 
 ; a whole head in s (up to but not including the blank line): answer or start forwarding
 (define handle-head (lambda (cid s head rest)
@@ -228,7 +255,12 @@
                             (begin
                               (if (< 0 (string-len now-body)) (tcp-send u now-body) 0)
                               (let (left (- cl (string-len now-body)))
-                                (map-set! CL cid (vector (if (< 0 left) 1 2) "" (+ (now) (if (< 0 left) BODY-MS FIRST-BYTE-MS)) u left)))
+                                (begin
+                                  (vector-set! s 0 (if (< 0 left) 1 2))
+                                  (vector-set! s 1 "")
+                                  (vector-set! s 2 (+ (now) (if (< 0 left) BODY-MS FIRST-BYTE-MS)))
+                                  (vector-set! s 3 u)
+                                  (vector-set! s 4 left)))
                               "forwarded")))))))))))))))))
 
 (define client-data (lambda (cid s data)
@@ -253,12 +285,21 @@
                 "body")))))
         "ignored: one request per connection")))))
 
+; a source past MAX-PER-SOURCE gets 503 and is closed, so one client can't hold every connection
 (define on-connection (lambda (cid)
-  (begin
-    (tcp-activate cid)
-    (tcp-set-active cid "active")
-    (map-set! CL cid (vector 0 "" (+ (now) HEAD-MS) "" 0))
-    "connected")))
+  (let (k (source-of (match (tcp-peer cid) ((ok p) p) ((err e) ""))))
+    (begin
+      (tcp-activate cid)
+      (if (< (src-count k) MAX-PER-SOURCE)
+        (begin
+          (map-set! SRC k (+ (src-count k) 1))
+          (tcp-set-active cid "active")
+          (map-set! CL cid (vector 0 "" (+ (now) HEAD-MS) "" 0 k))
+          "connected")
+        (begin
+          (tcp-send cid (respond "503 Service Unavailable" "too many connections from one address\n" ""))
+          (tcp-close cid)
+          "refused: too many from one source"))))))
 
 (define on-data (lambda (e)
   (let (cid (car e))

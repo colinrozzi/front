@@ -12,7 +12,7 @@ allowed_listen = ["0.0.0.0:443"]
 allowed_connect = ["127.0.0.1:8080"]
 max_connections = 256
 idle_timeout_secs = 120
-connect_timeout_secs = 5
+connect_timeout_secs = 1
 [handler.server_tls]
 enabled = true
 cert = "/var/lib/acme/colinrozzi.com/cert.pem"

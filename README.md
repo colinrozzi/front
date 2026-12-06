@@ -39,8 +39,15 @@ The front sets `X-Forwarded-Proto: https`, `X-Forwarded-For` (the peer) and `X-F
 | The body's time | 30 s | 408 |
 | The service's first byte | 30 s | 504 |
 | Between response chunks | 120 s | closed |
+| Connections from one source (IPv6: one /64) | 16 at once | 503 |
+| Connecting to a service | `connect_timeout_secs` = 1 in the manifest | 502 |
 
-Bad paths (`..`, `//`, `\`, `%2f`, control bytes) are refused with 400. An unknown host gets 421, and no route 404. Errors are fixed text, never an echo of the request.
+**The 1 s connect deadline matters:** the front's one handler waits on the connect, so a stuck service delays every client by that much. It needs theater #276 in the theater-repl the package runs on.
+
+**Refused with 400:**
+- a header name that isn't an RFC 9110 token, so `Cookie :`, a tab or a CR can't be trimmed into a real header upstream;
+- folded header lines;
+- paths with `..`, `//`, `\`, control bytes, or an encoded slash, dot, backslash or NUL (`%2f %2e %5c %00`), since routing matches the raw path and a service decodes it. Only the path part is checked, so an encoded query passes. An unknown host gets 421, and no route 404. Errors are fixed text, never an echo of the request.
 
 `examples/` has the two manifests as root would give them.
 
