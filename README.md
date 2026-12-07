@@ -42,7 +42,7 @@ The front sets `X-Forwarded-Proto: https`, `X-Forwarded-For` (the peer) and `X-F
 | Connections from one source (IPv6: one /64) | 16 at once | 503 |
 | Connecting to a service | `connect_timeout_secs` = 1 in the manifest | 502 |
 
-**The 1 s connect deadline matters:** the front's one handler waits on the connect, so a stuck service delays every client by that much. It needs theater #276 in the theater-repl the package runs on.
+**The 1 s connect deadline matters:** the front's one handler waits on the connect, so a stuck service delays every client by that much. It needs theater #276 in the theater-repl the package runs on (v0.1.66+).
 
 **Refused with 400:**
 - a header name that isn't an RFC 9110 token, so `Cookie :`, a tab or a CR can't be trimmed into a real header upstream;
@@ -66,7 +66,7 @@ The front sets `X-Forwarded-Proto: https`, `X-Forwarded-For` (the peer) and `X-F
 THEATER_REPL=<theater-repl with bundle, v0.1.58+> tests/test-front
 ```
 
-CI runs it with theater-repl v0.1.63, checked by size and sha256.
+CI runs it with theater-repl v0.1.66, checked by size and sha256, and with `CONNECT_DEADLINE=1`, so the stalled-connect check runs.
 
 ## Next
 

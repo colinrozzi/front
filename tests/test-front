@@ -10,8 +10,8 @@
 #   - the redirect mode: 308 to https for a served host, 421 otherwise, plain HTTP
 #   - a private route or a bad route refuses the start
 #   - a service with a full accept queue: 502 within connect_timeout_secs, and others are answered
-#     meanwhile (only with CONNECT_DEADLINE=1: needs theater #276 in the theater-repl, which no
-#     release has yet; without it the connect hangs and stalls the front, which is the point)
+#     meanwhile (with CONNECT_DEADLINE=1, as CI sets: needs theater #276 in the theater-repl,
+#     v0.1.66+; without it the connect hangs and stalls the front, which is the point)
 #   - a 17th connection from one source gets 503
 #   THEATER_REPL=<a theater-repl with bundle> (v0.1.58+)  OPENSSL=<openssl> (default: via nix shell)
 set -u

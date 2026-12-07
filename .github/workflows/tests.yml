@@ -9,10 +9,12 @@ on:
 permissions:
   contents: read
 env:
-  # bundle and start args (v0.1.58+); v0.1.63 is what tests/test-front was written against
-  THEATER_REPL_VERSION: v0.1.63
-  THEATER_REPL_SHA256: 253d8acdfa32855d4db5c8dc3c1eb8d175eed3e47b3e69a1d3132ffc6debde0f
-  THEATER_REPL_SIZE: "36056504"
+  # bundle and start args (v0.1.58+), and theater #276's connect deadline (v0.1.66, theater
+  # 5d2d98e), so the stalled-connect check runs rather than skips (lux's go-live condition)
+  THEATER_REPL_VERSION: v0.1.66
+  THEATER_REPL_SHA256: 6400533b6fa76a26a5568c4154deb359d769cc2a7e1da11ab13035119154ff0b
+  THEATER_REPL_SIZE: "39226936"
+  CONNECT_DEADLINE: "1"
 jobs:
   tests:
     runs-on: ubuntu-24.04
@@ -30,6 +32,16 @@ jobs:
           echo "$THEATER_REPL_SHA256  $RUNNER_TEMP/theater-repl" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/theater-repl"
           echo "THEATER_REPL=$RUNNER_TEMP/theater-repl" >> "$GITHUB_ENV"
+      # wasm-merge: v0.1.66's bundle composes the actor with granite-crypto through binaryen's
+      # wasm-merge (wisp's README). binaryen's own release, the version nixpkgs has, checked by sha256.
+      - name: wasm-merge (binaryen 129), pinned
+        run: |
+          set -eu
+          url="https://github.com/WebAssembly/binaryen/releases/download/version_129/binaryen-version_129-x86_64-linux.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/binaryen.tar.gz" "$url"
+          echo "50b9fa62b9abea752da92ec57e0c555fee578760cd237c40107957715d2976ba  $RUNNER_TEMP/binaryen.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/binaryen.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/binaryen-version_129/bin" >> "$GITHUB_PATH"
       - name: tests
         run: |
           set -u
