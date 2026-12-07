@@ -2,7 +2,7 @@
 
 The front of a host (colinrozzi/host): one Theater actor that owns :443 and :80, terminates TLS, routes requests by host and path to the services root runs, and checks colin's login before private routes. It replaces Caddy's job on server3. A package started by root from a reviewed manifest; see host's PLAN.md. Design: the field document doc/front-v0 (experiment ticket 0309).
 
-## v0: public routes
+## v0: routes and colin's login
 
 `front.wisp` is the whole package. Root starts it twice from the same wasm:
 
@@ -15,7 +15,7 @@ The front of a host (colinrozzi/host): one Theater actor that owns :443 and :80,
 - `routes` (a count, 1-24);
 - `route-1` .. `route-<routes>`, each `HOST PREFIX PORT ACCESS [HEADER,HEADER...]`.
 
-The longest matching prefix of the request's host wins, matching only at a `/`. `ACCESS` is `public`; a private route refuses the start until the login exists.
+The longest matching prefix of the request's host wins, matching only at a `/`. `ACCESS` is `public` or `private`. Once any route is private, two more args are required: `session-key` (the public half of login.wisp's signing key, hex) and `not-before` (seconds; sessions issued earlier are refused, `0` for none).
 
 **What passes to a service:**
 - the method, the path and query as sent, and the client's headers;
@@ -49,7 +49,30 @@ The front sets `X-Forwarded-Proto: https`, `X-Forwarded-For` (the peer) and `X-F
 - folded header lines;
 - paths with `..`, `//`, `\`, control bytes, or an encoded slash, dot, backslash or NUL (`%2f %2e %5c %00`), since routing matches the raw path and a service decodes it. Only the path part is checked, so an encoded query passes. An unknown host gets 421, and no route 404. Errors are fixed text, never an echo of the request.
 
-`examples/` has the two manifests as root would give them.
+**Private routes:**
+- **The session:** the request needs a valid `__Host-front` cookie. The front verifies its ed25519 signature against `session-key`, and checks that the host is this one, the expiry is ahead and it was issued no earlier than `not-before`.
+- **Without one:** a GET or HEAD gets 303 to `/login`, anything else 401.
+- **CSRF:** a non-GET must carry `Sec-Fetch-Site: same-origin` or `Origin: https://<host>`, else 403.
+- **What the service gets:** `X-Front-User: colin` (any client-sent `X-Front-*` is dropped). It never gets the session cookie, even when its route passes `Cookie`.
+
+## login.wisp
+
+colin's login, its own package, so the public front holds no keys (lux). It listens on loopback only, and the front routes `/login` and `/logout` to it.
+
+- **GET /login:** the form.
+- **POST /login:**
+  - the password is checked with `scrypt-check` against `login/hash`;
+  - the code with `totp-check` (the key handler: the TOTP secret never enters the actor), and it must be a step later than `login/totp-last`, which is then stored durably, so a code works once;
+  - on success: 303 to `/` with `__Host-front=v1.<issued>.<expiry>.<nonce>.<sig>`, signed by the key handler over `front-session v1\n<host>\n<issued>\n<expiry>\n<nonce>`.
+- **Cookie flags:** `__Host-`, Secure, HttpOnly, SameSite=Strict, `days` long (1-30).
+- **Rate limit:** at most 5 failures a minute per source (the front's `X-Forwarded-For`), counted before any check; then 429.
+- **/logout:** clears the cookie.
+
+**Args, all required:** `listen`, `host`, `key`, `totp`, `days`.
+
+**Revoking every session:** raise the front's `not-before`, or make a new key.
+
+`examples/` has the three manifests as root would give them.
 
 ## Tests
 
@@ -60,16 +83,16 @@ The front sets `X-Forwarded-Proto: https`, `X-Forwarded-For` (the peer) and `X-F
 - SSE streaming;
 - every limit, at its real deadline;
 - the redirect mode;
+- the login, end to end through the front (a wrong password; the right password and code; a code used twice; a private route with and without the session; the service seeing colin and not the cookie; a forged, re-dated, other-host or pre-not-before cookie; cross-site and same-origin POSTs; logout; the rate limit);
 - refused starts.
 
 ```sh
 THEATER_REPL=<theater-repl with bundle, v0.1.58+> tests/test-front
 ```
 
-CI runs it with theater-repl v0.1.66, checked by size and sha256, and with `CONNECT_DEADLINE=1`, so the stalled-connect check runs.
+CI runs it with theater-repl v0.1.67 (for `totp-check`), checked by size and sha256, and with `CONNECT_DEADLINE=1`, so the stalled-connect check runs.
 
 ## Next
 
-- The login (`login.wisp`, its own package, and private routes; doc/front-v0 section 5).
 - Plain `theater spawn` once bundle `--manifest` lands.
 - The host PR that runs it on server2 (after 0310). The port opening is colin's approval.

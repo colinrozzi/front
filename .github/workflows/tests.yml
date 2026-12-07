@@ -11,9 +11,10 @@ permissions:
 env:
   # bundle and start args (v0.1.58+), and theater #276's connect deadline (v0.1.66, theater
   # 5d2d98e), so the stalled-connect check runs rather than skips (lux's go-live condition)
-  THEATER_REPL_VERSION: v0.1.66
-  THEATER_REPL_SHA256: 6400533b6fa76a26a5568c4154deb359d769cc2a7e1da11ab13035119154ff0b
-  THEATER_REPL_SIZE: "39226936"
+  THEATER_REPL_VERSION: v0.1.67
+  THEATER_REPL_SHA256: 091787257aa5c362a1ea591ac3892269253d96cf796191780e60d2dda8a7f7f8
+  THEATER_REPL_SIZE: "39235096"
+  # and totp-check for login.wisp (v0.1.67, wisp #179)
   CONNECT_DEADLINE: "1"
 jobs:
   tests:
