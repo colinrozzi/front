@@ -12,7 +12,8 @@
 #     POST 401); logging in through the front (a wrong password 401; the right password and code
 #     303 with a cookie; the same code again 401); with the session, the service gets
 #     X-Front-User: colin and never the session cookie; a forged cookie, another host's, one from
-#     before not-before, and a cross-site POST are refused; 5 failures from a source, then 429
+#     before not-before, and a cross-site POST are refused; 5 failures from a source (IPv6 per /64,
+#     IPv4-mapped as IPv4), then 429; 30 from all sources, then 429 for everyone
 #   - a bad route refuses the start
 #   - a service with a full accept queue: 502 within connect_timeout_secs, and others are answered
 #     meanwhile (with CONNECT_DEADLINE=1, as CI sets: needs theater #276 in the theater-repl,
@@ -139,9 +140,9 @@ case "$ST" in *"start ready"*) ;; *) echo "test-front: FAILED (the not-before fr
 manifest badport front "127.0.0.1:$(free)" 1 0 "front.test / 99999 public"; BAD=$(spawn badport)
 for i in $(seq 1 40); do ss -ltn | grep -q ":$F " && ss -ltn | grep -q ":$R " && break; sleep 0.25; done
 
-CONNECT_DEADLINE=${CONNECT_DEADLINE:-0} python3 -I - "$F" "$R" "$T/cert.pem" "$NB" "$BAD" "$FULL" <<'PY'
+CONNECT_DEADLINE=${CONNECT_DEADLINE:-0} python3 -I - "$F" "$R" "$T/cert.pem" "$NB" "$BAD" "$FULL" "$LG" <<'PY'
 import json, socket, ssl, sys, threading, time
-front, redir, cert, late, bad, full = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), sys.argv[5], int(sys.argv[6])
+front, redir, cert, late, bad, full, login = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), sys.argv[5], int(sys.argv[6]), int(sys.argv[7])
 fails = []
 def check(name, cond, info=""):
     print(("ok   " if cond else "FAIL ") + name + ("" if cond else f"  ({info!r})"[:300]))
@@ -303,6 +304,21 @@ r = get("/logout")
 check("logout clears the cookie", b"Set-Cookie: __Host-front=; Path=/; Max-Age=0" in r and b"Location: /login" in r, r[:200])
 codes = [status(post("/login", f"password=wrong{i}&code=000000"))[:12] for i in range(5)]
 check("5 failures a minute from one source, then 429", "429" in status(post("/login", "password=right+password&code=000000")), codes)
+# straight to login.wisp's port, naming the source as the front would
+def direct(src, body="password=wrong&code=000000"):
+    s = socket.create_connection(("127.0.0.1", login), timeout=10)
+    s.sendall(f"POST /login HTTP/1.1\r\nHost: front.test\r\nX-Forwarded-For: {src}\r\nContent-Length: {len(body)}\r\n\r\n{body}".encode())
+    r = read_all(s); s.close(); return status(r)
+for i in range(5): direct("2001:db8:1:2::1")
+check("an IPv6 source is limited per /64 (another address in it gets 429)", "429" in direct("2001:db8:1:2::99"))
+check("another /64 still gets to try", "401" in direct("2001:db8:1:3::1"))
+for i in range(5): direct("9.9.9.9")
+check("an IPv4-mapped address counts as its IPv4 address", "429" in direct("::ffff:9.9.9.9"))
+n = 0; got = ""
+while n < 40:
+    got = direct(f"10.0.{n // 200}.{n % 200 + 1}"); n += 1
+    if "429" in got: break
+check("30 failures a minute from all sources, then 429 for everyone", "429" in got and n < 25, (n, got))
 check("a bad route refuses the start, naming it", "route-1: bad port" in bad, bad)
 print("test-front: " + ("ok" if not fails else f"{len(fails)} FAILED"))
 sys.exit(1 if fails else 0)

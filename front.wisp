@@ -136,6 +136,11 @@
 ; the address a connection comes from, IPv6 to its /64 (the first four groups as written)
 (define v6-prefix (lambda (a) (let (g (split-from a b-colon 0 (list)))
   (if (< (length g) 4) a (cat (list (list-get g 0) ":" (list-get g 1) ":" (list-get g 2) ":" (list-get g 3) "::/64"))))))
+; a peer "addr:port" or "[v6]:port" -> the address alone, for X-Forwarded-For
+(define addr-of (lambda (peer)
+  (if (has-prefix peer "[")
+    (let (e (string-index peer (string-ref "]" 0) 0)) (substring peer 1 (if (< e 0) (string-len peer) e)))
+    (host-of peer))))
 (define source-of (lambda (peer)
   (if (has-prefix peer "[")
     (let (e (string-index peer (string-ref "]" 0) 0)) (v6-prefix (substring peer 1 (if (< e 0) (string-len peer) e))))
@@ -306,7 +311,7 @@
                   (match (tcp-connect (string-append "127.0.0.1:" (vector-ref route 2)))
                     ((err e) (fail cid "502 Bad Gateway" "the service is not answering\n"))
                     ((ok u)
-                      (let (peer (match (tcp-peer cid) ((ok p) (host-of p)) ((err e) "")))
+                      (let (peer (match (tcp-peer cid) ((ok p) (addr-of p)) ((err e) "")))
                         (begin
                           (map-set! UP u cid)
                           (tcp-set-active u "active")

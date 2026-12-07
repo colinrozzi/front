@@ -9,8 +9,10 @@
 ;                     "front-session v1\n<host>\n<issued>\n<expiry>\n<nonce>"; the front verifies
 ;                     it with the key's public half
 ;   GET|POST /logout  clears the cookie, 303 to /login
-; At most 5 failed logins a minute per source (X-Forwarded-For, which the front sets and
-; overwrites; nothing else reaches this port), counted before any check, then 429.
+; At most 5 failed logins a minute per source and 30 from all sources together, counted before
+; any check, then 429 (lux). The source is the front's X-Forwarded-For (it sets and overwrites it;
+; nothing else reaches this port), as root keys sources: IPv4 per address, IPv4-mapped as IPv4,
+; IPv6 per /64. At most 1024 sources are tracked; past that, new ones get 429 until entries expire.
 ; Args, all required: listen, host (the cookie's host), key (the signing key's name), totp (the
 ; TOTP secret's name), days (the cookie's life, 1 to 30).
 (event-buffer 64)
@@ -18,7 +20,9 @@
 
 (define MAX-HEAD 8192)
 (define MAX-BODY 4096)
-(define FAIL-LIMIT 5)
+(define FAIL-LIMIT 5)        ; failures a minute from one source
+(define GLOBAL-LIMIT 30)     ; failures a minute from all sources together
+(define MAX-SOURCES 1024)    ; sources tracked at once
 (define HEAD-MS 10000u64)
 
 ; ── text helpers ────────────────────────────────────────────────────────────
@@ -109,17 +113,43 @@
 (define redirect (lambda (to extra) (respond "303 See Other" "text/plain; charset=utf-8" "" (cat (list "Location: " to "\r\n" extra)))))
 (define CLEAR "Set-Cookie: __Host-front=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict\r\n")
 
-; ── failures per source ─────────────────────────────────────────────────────
-; source -> (vector failures window-start-secs)
+; ── failures ────────────────────────────────────────────────────────────────
+; an address -> the source it counts as: IPv4 as itself, ::ffff:a.b.c.d as a.b.c.d, other IPv6 by
+; its first four groups (a /64; "::" written early only makes the key coarser, never finer)
+(define v6-groups (lambda (a) (split-from a (string-ref ":" 0) 0 (list))))
+(define source-key (lambda (a)
+  (let (a (trim a))
+    (if (< (string-index a (string-ref ":" 0) 0) 0) a
+      (if (has-prefix a "::ffff:") (substring a 7 (string-len a))
+        (let (g (v6-groups a))
+          (if (< (length g) 4) (string-append a "/64")
+            (cat (list (list-get g 0) ":" (list-get g 1) ":" (list-get g 2) ":" (list-get g 3) "::/64")))))))))
+; source -> (vector failures window-start-secs); GLOBAL: the same for all sources together
 (define FAILS (hash-map))
-(define fails-now (lambda (src t)
-  (match (map-get FAILS src)
-    ((none) 0)
-    ((some v) (if (< (+ (vector-ref v 1) 60u64) t) (begin (map-delete! FAILS src) 0) (vector-ref v 0))))))
+(define GLOBAL (vector 0 0u64))
+(define live? (lambda (v t) (not (< (+ (vector-ref v 1) 60u64) t))))
+(define prune (lambda (ks t)
+  (if (null? ks) 0
+    (begin
+      (match (map-get FAILS (car ks)) ((some v) (if (live? v t) 0 (map-delete! FAILS (car ks)))) ((none) 0))
+      (prune (cdr ks) t)))))
+(define fails-of (lambda (src t) (match (map-get FAILS src) ((none) 0) ((some v) (if (live? v t) (vector-ref v 0) 0)))))
+(define global-now (lambda (t) (if (live? GLOBAL t) (vector-ref GLOBAL 0) 0)))
+; why this source may not try now, or ""
+(define limited (lambda (src t)
+  (begin
+    (prune (map-keys FAILS) t)
+    (if (< (- GLOBAL-LIMIT 1) (global-now t)) "too many tries from everyone"
+      (if (< (- FAIL-LIMIT 1) (fails-of src t)) "too many tries from your address"
+        (if (and (= (fails-of src t) 0) (< (- MAX-SOURCES 1) (length (map-keys FAILS)))) "too many tries from everyone"
+          ""))))))
 (define fail-count (lambda (src t)
-  (match (map-get FAILS src)
-    ((none) (map-set! FAILS src (vector 1 t)))
-    ((some v) (vector-set! v 0 (+ (vector-ref v 0) 1))))))
+  (begin
+    (match (map-get FAILS src)
+      ((some v) (if (live? v t) (vector-set! v 0 (+ (vector-ref v 0) 1)) (map-set! FAILS src (vector 1 t))))
+      ((none) (map-set! FAILS src (vector 1 t))))
+    (if (live? GLOBAL t) (vector-set! GLOBAL 0 (+ (vector-ref GLOBAL 0) 1))
+      (begin (vector-set! GLOBAL 0 1) (vector-set! GLOBAL 1 t))))))
 
 ; ── the login ───────────────────────────────────────────────────────────────
 (define last-step (lambda () (match (fs-read-text "login/totp-last") ((ok s) (str->u64 (trim s))) ((err e) 0u64))))
@@ -135,23 +165,24 @@
           ((err e) "")))))))
 (define days-u64 (lambda (d) (if (= d 0) 0u64 (+ 1u64 (days-u64 (- d 1))))))
 
-; password and code -> "" when both are right (the step is then stored), else why not (never which)
+; password and code -> "" when both are right (the step is then stored), else why not (never
+; which). Both are checked every time, then decided, so the time taken doesn't say whether the
+; password was right (lux).
 (define check (lambda (password code)
   (let (line (hash-line))
     (if (string=? line "") "no password is set"
-      (if (not (scrypt-check password line)) "wrong password or code"
-        (match (totp-check TOTP code)
-          ((err e) "wrong password or code")
-          ((ok step)
-            (if (not (< (last-step) step)) "wrong password or code"
-              (match (fs-write-durable "login/totp-last" (u64->str step))
-                ((err e) "the login could not be saved")
-                ((ok x) ""))))))))))
+      (let (pw-ok (scrypt-check password line))
+        (let (step (match (totp-check TOTP code) ((ok s) s) ((err e) 0u64)))
+          (if (or (not pw-ok) (not (< (last-step) step))) "wrong password or code"
+            (match (fs-write-durable "login/totp-last" (u64->str step))
+              ((err e) "the login could not be saved")
+              ((ok x) "")))))))))
 
-(define login-post (lambda (src body)
+(define login-post (lambda (from body)
   (let (t (now-secs))
-    (if (< (- FAIL-LIMIT 1) (fails-now src t))
-      (respond "429 Too Many Requests" html (form-page "Too many tries: wait a minute.") "Retry-After: 60\r\n")
+  (let (src (source-key from))
+    (if (not (string=? (limited src t) ""))
+      (respond "429 Too Many Requests" html (form-page (string-append (limited src t) ": wait a minute.")) "Retry-After: 60\r\n")
       (let (pairs (split-from body (string-ref "&" 0) 0 (list)))
         (let (why (check (form-field pairs "password") (form-field pairs "code")))
           (if (string=? why "")
@@ -159,7 +190,7 @@
               (if (string=? v "") (respond "500 Internal Server Error" html (form-page "The session could not be signed.") "")
                 (redirect "/" (cat (list "Set-Cookie: __Host-front=" v "; Path=/; Max-Age=" (num->str (* DAYS 86400))
                   "; Secure; HttpOnly; SameSite=Strict\r\n")))))
-            (begin (fail-count src t) (respond "401 Unauthorized" html (form-page why) "")))))))))
+            (begin (fail-count src t) (respond "401 Unauthorized" html (form-page why) ""))))))))))
 
 ; ── requests ────────────────────────────────────────────────────────────────
 (define header-get (lambda (lines i name)
