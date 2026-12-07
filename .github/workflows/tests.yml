@@ -10,9 +10,9 @@ permissions:
   contents: read
 env:
   # bundle and start args (v0.1.58+); v0.1.63 is what tests/test-front was written against
-  THEATER_REPL_VERSION: v0.1.63
-  THEATER_REPL_SHA256: 253d8acdfa32855d4db5c8dc3c1eb8d175eed3e47b3e69a1d3132ffc6debde0f
-  THEATER_REPL_SIZE: "36056504"
+  THEATER_REPL_VERSION: v0.1.67
+  THEATER_REPL_SHA256: 091787257aa5c362a1ea591ac3892269253d96cf796191780e60d2dda8a7f7f8
+  THEATER_REPL_SIZE: "39235096"
 jobs:
   tests:
     runs-on: ubuntu-24.04

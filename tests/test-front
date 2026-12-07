@@ -8,7 +8,12 @@
 #   - SSE streams: the first event arrives before the service has finished
 #   - limits: a silent client gets 408 in about HEAD-MS; a big head 431; a silent service 504
 #   - the redirect mode: 308 to https for a served host, 421 otherwise, plain HTTP
-#   - a private route or a bad route refuses the start
+#   - the login (login.wisp beside the front): a private route without a session (303 to /login, a
+#     POST 401); logging in through the front (a wrong password 401; the right password and code
+#     303 with a cookie; the same code again 401); with the session, the service gets
+#     X-Front-User: colin and never the session cookie; a forged cookie, another host's, one from
+#     before not-before, and a cross-site POST are refused; 5 failures from a source, then 429
+#   - a bad route refuses the start
 #   - a service with a full accept queue: 502 within connect_timeout_secs, and others are answered
 #     meanwhile (only with CONNECT_DEADLINE=1: needs theater #276 in the theater-repl, which no
 #     release has yet; without it the connect hangs and stalls the front, which is the point)
@@ -20,11 +25,12 @@ H=$(cd "$(dirname "$0")/.." && pwd); TR=${THEATER_REPL:-theater-repl}
 OPENSSL=${OPENSSL:-}
 [ -n "$OPENSSL" ] || if command -v openssl >/dev/null; then OPENSSL=openssl; else OPENSSL="nix shell nixpkgs#openssl -c openssl"; fi
 free() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
-T=$(mktemp -d); P=$(free); F=$(free); R=$(free); A=$(free); B=$(free); FULL=$(free)
+T=$(mktemp -d); P=$(free); F=$(free); R=$(free); A=$(free); B=$(free); FULL=$(free); LG=$(free); NB=$(free)
 trap '"$TR" -p "$P" down >/dev/null 2>&1; kill $(jobs -p) 2>/dev/null; rm -rf "${T:?}"' EXIT
-mkdir -p "$T/root" "$T/pkg"
-cp "$H/front.wisp" "$T/pkg/"
+mkdir -p "$T/root/login" "$T/pkg" "$T/keys"; chmod 700 "$T/keys"
+cp "$H/front.wisp" "$H/login.wisp" "$T/pkg/"
 "$TR" bundle "$T/front" "$T/pkg" front.wisp >/dev/null || { echo "test-front: FAILED (bundle)"; exit 1; }
+"$TR" bundle "$T/login" "$T/pkg" login.wisp >/dev/null || { echo "test-front: FAILED (bundle login)"; exit 1; }
 $OPENSSL req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=front.test \
   -addext "subjectAltName=DNS:front.test,DNS:other.test" -keyout "$T/key.pem" -out "$T/cert.pem" >/dev/null 2>&1 \
   || { echo "test-front: FAILED (test certificate)"; exit 1; }
@@ -61,7 +67,7 @@ time.sleep(3600)
 PY
 
 # the daemon holds the certificate, so a package it spawns may name the same files (narrow-only)
-printf '[filesystem]\nroot = "%s"\n[tcp.server_tls]\ncert = "%s"\nkey = "%s"\n' "$T/root" "$T/cert.pem" "$T/key.pem" > "$T/config.toml"
+printf '[filesystem]\nroot = "%s"\n[keys]\ndir = "%s"\n[tcp.server_tls]\ncert = "%s"\nkey = "%s"\n' "$T/root" "$T/keys" "$T/cert.pem" "$T/key.pem" > "$T/config.toml"
 "$TR" -p "$P" --config "$T/config.toml" serve > "$T/daemon.log" 2>&1 &
 for i in $(seq 1 40); do "$TR" -p "$P" list >/dev/null 2>&1 && break; sleep 0.25; done
 S=$("$TR" -p "$P" new boot)
@@ -69,15 +75,19 @@ S=$("$TR" -p "$P" new boot)
 "$TR" -p "$P" eval "$S" '(msg-register)' >/dev/null
 "$TR" -p "$P" eval "$S" '(define on-message (lambda (e) (bytes->string (car e))))' >/dev/null
 ME=$("$TR" -p "$P" eval "$S" '(self)' | tail -1 | tr -d '"')
+# the login's test secrets: a signing key, a TOTP secret (RFC 6238's) and a password hash
+SKEY=$("$TR" -p "$P" eval "$S" '(match (key-new "front-session") ((ok p) p) ((err e) e))' | tail -1 | tr -d '"')
+printf 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' > "$T/keys/front-totp"; mv "$T/keys/front-totp" "$T/keys/front-totp.totp"; chmod 600 "$T/keys/front-totp.totp"
+"$TR" -p "$P" eval "$S" '(match (scrypt-hash "right password") ((ok h) h) ((err e) e))' | tail -1 | tr -d '"' > "$T/root/login/hash"
 
-# manifest NAME MODE LISTEN TLS(0/1) ROUTES...: the package with explicit grants and nothing else
+# manifest NAME MODE LISTEN TLS(0/1) NOT-BEFORE ROUTES...: the package with explicit grants and nothing else
 manifest() {
-  local name=$1 mode=$2 listen=$3 tls=$4; shift 4
-  local args="start front.wisp\\nreport $ME\\narg mode $mode\\narg listen $listen\\narg routes $#" i=1
+  local name=$1 mode=$2 listen=$3 tls=$4 nb=$5; shift 5
+  local args="start front.wisp\\nreport $ME\\narg mode $mode\\narg listen $listen\\narg session-key $SKEY\\narg not-before $nb\\narg routes $#" i=1
   for r in "$@"; do args="$args\\narg route-$i $r"; i=$((i + 1)); done
   {
     printf 'name = "%s"\nversion = "0.1.0"\npackage = "%s"\ninitial_state = "%s"\n' "$name" "$T/front.wasm" "$args"
-    printf '[[handler]]\ntype = "tcp"\nallowed_listen = ["%s"]\nallowed_connect = ["127.0.0.1:%s", "127.0.0.1:%s", "127.0.0.1:%s"]\nmax_connections = 64\nconnect_timeout_secs = 1\n' "$listen" "$A" "$B" "$FULL"
+    printf '[[handler]]\ntype = "tcp"\nallowed_listen = ["%s"]\nallowed_connect = ["127.0.0.1:%s", "127.0.0.1:%s", "127.0.0.1:%s", "127.0.0.1:%s"]\nmax_connections = 64\nconnect_timeout_secs = 1\n' "$listen" "$A" "$B" "$FULL" "$LG"
     [ "$tls" = 1 ] && printf '[handler.server_tls]\nenabled = true\ncert = "%s"\nkey = "%s"\nauto_handshake = true\n' "$T/cert.pem" "$T/key.pem"
     printf '[[handler]]\ntype = "timer"\n'
   } > "$T/$name.toml"
@@ -94,18 +104,44 @@ spawn() {
   done
   echo "no start report from $id"
 }
-ROUTES=("front.test / $A public" "front.test /b $B public" "front.test /pass $A public Cookie,Authorization" "other.test / $B public" "front.test /full $FULL public")
-manifest front front "127.0.0.1:$F" 1 "${ROUTES[@]}"; ST=$(spawn front)
+# login.wisp: loopback only, its key and TOTP secret by name, its own directory
+cat > "$T/login.toml" <<M
+name = "login"
+version = "0.1.0"
+package = "$T/login.wasm"
+initial_state = "start login.wisp\\nreport $ME\\narg listen 127.0.0.1:$LG\\narg host front.test\\narg key front-session\\narg totp front-totp\\narg days 7"
+[[handler]]
+type = "tcp"
+allowed_listen = ["127.0.0.1:$LG"]
+allowed_connect = []
+max_connections = 32
+[[handler]]
+type = "timer"
+[[handler]]
+type = "random"
+[[handler]]
+type = "keys"
+keys = ["front-session", "front-totp"]
+[[handler]]
+type = "filesystem"
+path = "$T/root"
+M
+ST=$(spawn login); case "$ST" in *"start ready"*) ;; *) echo "test-front: FAILED (the login did not start: $ST)"; exit 1;; esac
+ROUTES=("front.test / $A public" "front.test /b $B public" "front.test /pass $A public Cookie,Authorization" "other.test / $B public" "front.test /full $FULL public"
+        "front.test /login $LG public" "front.test /logout $LG public" "front.test /personal $A private Cookie" "other.test /personal $A private")
+manifest front front "127.0.0.1:$F" 1 0 "${ROUTES[@]}"; ST=$(spawn front)
 case "$ST" in *"start ready"*) ;; *) echo "test-front: FAILED (the front did not start: $ST)"; exit 1;; esac
-manifest redir redirect "127.0.0.1:$R" 0 "${ROUTES[@]}"; ST=$(spawn redir)
+manifest redir redirect "127.0.0.1:$R" 0 0 "${ROUTES[@]}"; ST=$(spawn redir)
 case "$ST" in *"start ready"*) ;; *) echo "test-front: FAILED (the redirect did not start: $ST)"; exit 1;; esac
-manifest private front "127.0.0.1:$(free)" 1 "front.test / $A private"; PRIV=$(spawn private)
-manifest badport front "127.0.0.1:$(free)" 1 "front.test / 99999 public"; BAD=$(spawn badport)
+# a front whose not-before is in the future: every session so far is refused
+manifest late front "127.0.0.1:$NB" 1 "$(( $(date +%s) + 3600 ))" "front.test /personal $A private"; ST=$(spawn late)
+case "$ST" in *"start ready"*) ;; *) echo "test-front: FAILED (the not-before front did not start: $ST)"; exit 1;; esac
+manifest badport front "127.0.0.1:$(free)" 1 0 "front.test / 99999 public"; BAD=$(spawn badport)
 for i in $(seq 1 40); do ss -ltn | grep -q ":$F " && ss -ltn | grep -q ":$R " && break; sleep 0.25; done
 
-CONNECT_DEADLINE=${CONNECT_DEADLINE:-0} python3 -I - "$F" "$R" "$T/cert.pem" "$PRIV" "$BAD" "$FULL" <<'PY'
+CONNECT_DEADLINE=${CONNECT_DEADLINE:-0} python3 -I - "$F" "$R" "$T/cert.pem" "$NB" "$BAD" "$FULL" <<'PY'
 import json, socket, ssl, sys, threading, time
-front, redir, cert, priv, bad, full = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], int(sys.argv[6])
+front, redir, cert, late, bad, full = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), sys.argv[5], int(sys.argv[6])
 fails = []
 def check(name, cond, info=""):
     print(("ok   " if cond else "FAIL ") + name + ("" if cond else f"  ({info!r})"[:300]))
@@ -228,7 +264,45 @@ check("redirect: 308 to https, same host and path", status(r).startswith("HTTP/1
 check("redirect: an unknown host gets 421, no Location", status(plain(b"GET / HTTP/1.1\r\nHost: evil.test\r\n\r\n")).startswith("HTTP/1.1 421"))
 check("redirect: nothing is proxied", b"path" not in plain(b"GET /hello HTTP/1.1\r\nHost: front.test\r\n\r\n"))
 
-check("a private route refuses the start (no login in v0)", "only public routes" in priv, priv)
+# ── the login ──
+import hmac, hashlib, struct, re
+def totp(step): 
+    m = hmac.new(b"12345678901234567890", struct.pack(">Q", step), hashlib.sha1).digest(); o = m[19] & 15
+    return "%06d" % ((struct.unpack(">I", m[o:o+4])[0] & 0x7fffffff) % 1000000)
+def post(path, body, extra=""):
+    return req(f"POST {path} HTTP/1.1\r\nHost: front.test\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {len(body)}\r\n{extra}\r\n{body}".encode())
+r = get("/personal/x")
+check("a private GET without a session goes to /login", status(r).startswith("HTTP/1.1 303") and b"Location: /login\r\n" in r, r[:120])
+r = post("/personal/x", "a=1")
+check("a private POST without a session gets 401", status(r).startswith("HTTP/1.1 401"), r[:80])
+check("the login form is served through the front", status(get("/login")).startswith("HTTP/1.1 200") and b"<form method=post" in get("/login"))
+step = int(time.time()) // 30
+check("a wrong password gets 401", status(post("/login", f"password=wrong&code={totp(step)}")).startswith("HTTP/1.1 401"))
+r = post("/login", f"password=right+password&code={totp(step)}")
+m = re.search(rb"Set-Cookie: __Host-front=([^;]+); Path=/; Max-Age=604800; Secure; HttpOnly; SameSite=Strict", r)
+check("the right password and code: 303 with the session cookie", status(r).startswith("HTTP/1.1 303") and m is not None, r[:300])
+cookie = m.group(1).decode() if m else "none"
+check("the same code again is refused (a code works once)", status(post("/login", f"password=right+password&code={totp(step)}")).startswith("HTTP/1.1 401"))
+r = get("/personal/x", extra=f"Cookie: theme=dark; __Host-front={cookie}\r\nX-Front-User: mallory\r\n")
+h = echo(r).get("headers", {})
+check("with the session, a private route is served as colin", h.get("x-front-user") == "colin", (status(r), h))
+check("the service never gets the session cookie, only the others", h.get("cookie") == "theme=dark", h.get("cookie"))
+parts = cookie.split(".")
+forged = ".".join(parts[:4] + [("0" if parts[4][0] != "0" else "1") + parts[4][1:]]) if len(parts) == 5 else "x"
+check("a forged signature is refused", status(get("/personal/x", extra=f"Cookie: __Host-front={forged}\r\n")).startswith("HTTP/1.1 303"))
+later = ".".join(parts[:2] + [str(int(parts[2]) + 86400)] + parts[3:]) if len(parts) == 5 else "x"
+check("a cookie with its expiry moved is refused", status(get("/personal/x", extra=f"Cookie: __Host-front={later}\r\n")).startswith("HTTP/1.1 303"))
+check("a session for front.test is refused on other.test", status(get("/personal/x", "other.test", extra=f"Cookie: __Host-front={cookie}\r\n")).startswith("HTTP/1.1 303"))
+s = socket.create_connection(("127.0.0.1", late), timeout=10); s = ctx.wrap_socket(s, server_hostname="front.test")
+s.sendall(f"GET /personal/x HTTP/1.1\r\nHost: front.test\r\nCookie: __Host-front={cookie}\r\n\r\n".encode()); r = read_all(s); s.close()
+check("a session from before not-before is refused", status(r).startswith("HTTP/1.1 303"), r[:80])
+check("a cross-site POST with the session gets 403", status(post("/personal/x", "a=1", f"Cookie: __Host-front={cookie}\r\n")).startswith("HTTP/1.1 403"))
+r = post("/personal/x", "a=1", f"Cookie: __Host-front={cookie}\r\nOrigin: https://front.test\r\n")
+check("a same-origin POST with the session is served", echo(r).get("method") == "POST", r[:120])
+r = get("/logout")
+check("logout clears the cookie", b"Set-Cookie: __Host-front=; Path=/; Max-Age=0" in r and b"Location: /login" in r, r[:200])
+codes = [status(post("/login", f"password=wrong{i}&code=000000"))[:12] for i in range(5)]
+check("5 failures a minute from one source, then 429", "429" in status(post("/login", "password=right+password&code=000000")), codes)
 check("a bad route refuses the start, naming it", "route-1: bad port" in bad, bad)
 print("test-front: " + ("ok" if not fails else f"{len(fails)} FAILED"))
 sys.exit(1 if fails else 0)
