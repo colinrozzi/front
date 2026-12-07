@@ -32,6 +32,16 @@ jobs:
           echo "$THEATER_REPL_SHA256  $RUNNER_TEMP/theater-repl" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/theater-repl"
           echo "THEATER_REPL=$RUNNER_TEMP/theater-repl" >> "$GITHUB_ENV"
+      # wasm-merge: v0.1.66's bundle composes the actor with granite-crypto through binaryen's
+      # wasm-merge (wisp's README). binaryen's own release, the version nixpkgs has, checked by sha256.
+      - name: wasm-merge (binaryen 129), pinned
+        run: |
+          set -eu
+          url="https://github.com/WebAssembly/binaryen/releases/download/version_129/binaryen-version_129-x86_64-linux.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/binaryen.tar.gz" "$url"
+          echo "50b9fa62b9abea752da92ec57e0c555fee578760cd237c40107957715d2976ba  $RUNNER_TEMP/binaryen.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/binaryen.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/binaryen-version_129/bin" >> "$GITHUB_PATH"
       - name: tests
         run: |
           set -u
