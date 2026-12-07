@@ -8,8 +8,11 @@
 ;             whole tcp block's)
 ; Every arg is required (a start file can't test for a missing one): mode, listen, routes (the
 ; count, 1 to 24), and route-1 .. route-<routes>, each "HOST PREFIX PORT ACCESS [HEADER,...]". The longest
-; matching prefix of the request's host wins. ACCESS is public (v0: a private route refuses the
-; start until the login exists). Cookie and Authorization reach a service only if its route names
+; matching prefix of the request's host wins. ACCESS is public, or private: then the request
+; needs a valid __Host-front cookie (made by login.wisp, verified here with arg session-key, the
+; signing key's public half, and not before arg not-before, seconds; both required once any route
+; is private), and a non-GET one must come from the same origin. Without a session, a GET gets
+; 303 to /login, anything else 401. The service gets X-Front-User: colin and never the cookie. Cookie and Authorization reach a service only if its route names
 ; them; X-Forwarded-*, X-Real-IP, X-Front-* and Forwarded from the client never do, and the front
 ; sets X-Forwarded-Proto, -For and -Host itself.
 ; HTTP/1.1, one request per connection both ways (Connection: close), the response relayed as it
@@ -80,13 +83,14 @@
       (let (port (str->num (list-get w 2)))
         (if (or (< port 1) (< 65535 port)) (config-error (string-append k ": bad port"))
           (if (not (has-prefix (list-get w 1) "/")) (config-error (string-append k ": the prefix must start with /"))
-            (if (not (string=? (list-get w 3) "public"))
-              (config-error (string-append k ": only public routes until the login exists (v0)"))
+            (if (not (or (string=? (list-get w 3) "public") (string=? (list-get w 3) "private")))
+              (config-error (string-append k ": ACCESS is public or private"))
               (begin
                 (vector-set! CFG 0 (list-push (vector-ref CFG 0) (vector (list-get w 0) (list-get w 1) (num->str port)
-                  (if (= (length w) 5) (split-from (list-get w 4) b-comma 0 (list)) (list)))))
+                  (if (= (length w) 5) (split-from (list-get w 4) b-comma 0 (list)) (list)) (list-get w 3))))
                 (map-set! HOSTS (list-get w 0) 1)
                 1)))))))))
+(define any-private (lambda (rs) (if (null? rs) 0 (if (string=? (vector-ref (car rs) 4) "private") 1 (any-private (cdr rs))))))
 (define read-routes (lambda (i n)
   (if (< n i) (length (vector-ref CFG 0))
     (let (k (string-append "route-" (num->str i)))
@@ -132,6 +136,11 @@
 ; the address a connection comes from, IPv6 to its /64 (the first four groups as written)
 (define v6-prefix (lambda (a) (let (g (split-from a b-colon 0 (list)))
   (if (< (length g) 4) a (cat (list (list-get g 0) ":" (list-get g 1) ":" (list-get g 2) ":" (list-get g 3) "::/64"))))))
+; a peer "addr:port" or "[v6]:port" -> the address alone, for X-Forwarded-For
+(define addr-of (lambda (peer)
+  (if (has-prefix peer "[")
+    (let (e (string-index peer (string-ref "]" 0) 0)) (substring peer 1 (if (< e 0) (string-len peer) e)))
+    (host-of peer))))
 (define source-of (lambda (peer)
   (if (has-prefix peer "[")
     (let (e (string-index peer (string-ref "]" 0) 0)) (v6-prefix (substring peer 1 (if (< e 0) (string-len peer) e))))
@@ -191,7 +200,65 @@
 (define kept (lambda (route hs acc)
   (if (null? hs) acc
     (kept route (cdr hs)
-      (if (pass? route (car (car hs))) (list-push acc (cat (list (car (car hs)) ": " (car (cdr (car hs))) "\r\n"))) acc)))))
+      (if (not (pass? route (car (car hs)))) acc
+        (if (ci=? (car (car hs)) "cookie")
+          (let (rest (join-semi (strip-session (split-from (car (cdr (car hs))) (string-ref ";" 0) 0 (list)) (list))))
+            (if (string=? rest "") acc (list-push acc (cat (list "Cookie: " rest "\r\n")))))
+          (list-push acc (cat (list (car (car hs)) ": " (car (cdr (car hs))) "\r\n")))))))))
+
+; ── sessions (private routes) ───────────────────────────────────────────────
+; u64 seconds since 1970, as login.wisp writes them
+(define u64-digit (lambda (d) (if (= d 0) 0u64 (+ 1u64 (u64-digit (- d 1))))))
+(define u64-from (lambda (s i acc)
+  (if (= i (string-len s)) acc (u64-from s (+ i 1) (+ (* acc 10u64) (u64-digit (- (s32 (string-ref s i)) 48)))))))
+(define digits-check (lambda (s i)
+  (if (= i (string-len s)) 1
+    (let (d (- (s32 (string-ref s i)) 48)) (if (or (< d 0) (< 9 d)) 0 (digits-check s (+ i 1)))))))
+(define digits? (lambda (s n) (and (< 0 (string-len s)) (and (< (string-len s) (+ n 1)) (digits-check s 0)))))
+(define hex-check (lambda (s i)
+  (if (= i (string-len s)) 1
+    (let (c (s32 (string-ref s i))) (if (or (and (< 47 c) (< c 58)) (and (< 96 c) (< c 103))) (hex-check s (+ i 1)) 0)))))
+(define hex? (lambda (s n) (and (= (string-len s) n) (hex-check s 0))))
+; SESS: 0 the session key's public half, 1 not-before (u64), 2 whether any route is private
+(define SESS (vector "" 0u64 0))
+; the __Host-front value among a Cookie header's pairs, or ""
+(define front-cookie (lambda (pairs)
+  (if (null? pairs) ""
+    (let (p (trim (car pairs)))
+      (if (has-prefix p "__Host-front=") (substring p 13 (string-len p)) (front-cookie (cdr pairs)))))))
+; whether a cookie value is a live session for host: v1.<issued>.<expiry>.<nonce>.<sig>, signed by
+; the session key over "front-session v1\n<host>\n<issued>\n<expiry>\n<nonce>", issued no earlier
+; than not-before, expiry still ahead
+(define session-ok (lambda (v host)
+  (let (w (split-from v (string-ref "." 0) 0 (list)))
+    (if (not (= (length w) 5)) 0
+      (if (not (and (string=? (list-get w 0) "v1") (and (digits? (list-get w 1) 12) (and (digits? (list-get w 2) 12)
+            (and (hex? (list-get w 3) 32) (hex? (list-get w 4) 128))))))
+        0
+        (let (issued (u64-from (list-get w 1) 0 0u64))
+          (let (expiry (u64-from (list-get w 2) 0 0u64))
+            (if (or (< issued (vector-ref SESS 1)) (not (< (/ (now) 1000u64) expiry))) 0
+              (verify (vector-ref SESS 0) (list-get w 4)
+                (cat (list "front-session v1\n" host "\n" (list-get w 1) "\n" (list-get w 2) "\n" (list-get w 3))))))))))))
+; "" to let a request through, else what to answer: login (303 to /login), unauthorized, cross-site
+(define gate (lambda (route hs host method)
+  (if (not (string=? (vector-ref route 4) "private")) ""
+    (let (cookie (front-cookie (split-from (header-get hs "cookie") (string-ref ";" 0) 0 (list))))
+      (if (not (session-ok cookie host)) (if (or (string=? method "GET") (string=? method "HEAD")) "login" "unauthorized")
+        (if (or (string=? method "GET") (string=? method "HEAD")) ""
+          (if (or (string=? (header-get hs "sec-fetch-site") "same-origin") (string=? (header-get hs "origin") (string-append "https://" host))) ""
+            "cross-site")))))))
+(define refuse (lambda (cid why)
+  (if (string=? why "login")
+    (begin (tcp-send cid (respond "303 See Other" "" "Location: /login\r\n")) (drop cid) "to login")
+    (if (string=? why "unauthorized") (fail cid "401 Unauthorized" "log in first\n")
+      (fail cid "403 Forbidden" "not from this site\n")))))
+; a Cookie value without the session's own pair, so no service ever sees the session
+(define strip-session (lambda (pairs acc)
+  (if (null? pairs) acc
+    (strip-session (cdr pairs)
+      (if (has-prefix (trim (car pairs)) "__Host-front=") acc (list-push acc (trim (car pairs))))))))
+(define join-semi (lambda (xs) (if (null? xs) "" (if (null? (cdr xs)) (car xs) (string-append (car xs) (string-append "; " (join-semi (cdr xs))))))))
 
 ; the host without a port, lower case kept as sent (routes name hosts as browsers send them)
 (define host-of (lambda (h) (let (c (string-index h b-colon 0)) (if (< c 0) h (substring h 0 c)))))
@@ -235,6 +302,8 @@
       (let (found (route-for host (let (q (string-index target (string-ref "?" 0) 0)) (if (< q 0) target (substring target 0 q)))))
         (if (null? found) (fail cid "404 Not Found" "not found\n")
           (let (route (car found))
+          (let (why (gate route hs host method))
+          (if (not (string=? why "")) (refuse cid why)
           (if (not (string=? (header-get hs "transfer-encoding") "")) (fail cid "411 Length Required" "chunked request bodies are not taken; send Content-Length\n")
             (let (cl (if (string=? (header-get hs "content-length") "") 0 (str->num (header-get hs "content-length"))))
               (if (or (< cl 0) (< 1 (header-count hs "content-length" 0))) (fail cid "400 Bad Request" "bad Content-Length\n")
@@ -242,7 +311,7 @@
                   (match (tcp-connect (string-append "127.0.0.1:" (vector-ref route 2)))
                     ((err e) (fail cid "502 Bad Gateway" "the service is not answering\n"))
                     ((ok u)
-                      (let (peer (match (tcp-peer cid) ((ok p) (host-of p)) ((err e) "")))
+                      (let (peer (match (tcp-peer cid) ((ok p) (addr-of p)) ((err e) "")))
                         (begin
                           (map-set! UP u cid)
                           (tcp-set-active u "active")
@@ -250,6 +319,7 @@
                             (cat (kept route hs (list)))
                             (if (< 0 cl) (cat (list "Content-Length: " (num->str cl) "\r\n")) "")
                             "X-Forwarded-Proto: https\r\nX-Forwarded-For: " peer "\r\nX-Forwarded-Host: " host
+                            (if (string=? (vector-ref route 4) "private") "\r\nX-Front-User: colin" "")
                             "\r\nConnection: close\r\n\r\n")))
                           (let (now-body (if (< cl (string-len rest)) (substring rest 0 cl) rest))
                             (begin
@@ -261,7 +331,7 @@
                                   (vector-set! s 2 (+ (now) (if (< 0 left) BODY-MS FIRST-BYTE-MS)))
                                   (vector-set! s 3 u)
                                   (vector-set! s 4 left)))
-                              "forwarded")))))))))))))))))
+                              "forwarded")))))))))))))))))))
 
 (define client-data (lambda (cid s data)
   (let (phase (vector-ref s 0))
@@ -343,6 +413,13 @@
   (if (or (< n 1) (< 24 n)) (error "routes is the number of routes, 1 to 24")
     (begin
       (read-routes 1 n)
+      (if (any-private (vector-ref CFG 0))
+        (begin
+          (vector-set! SESS 0 (start-arg "session-key"))
+          (vector-set! SESS 1 (u64-from (start-arg "not-before") 0 0u64))
+          (if (not (hex? (vector-ref SESS 0) 64)) (config-error "session-key: 64 hex digits, the signing key's public half") 0)
+          (if (not (digits? (start-arg "not-before") 12)) (config-error "not-before: seconds since 1970 (0 for none)") 0))
+        0)
       (if (not (null? (vector-ref CFG 1))) (error (cat (map-list (lambda (e) (string-append e "; ")) (vector-ref CFG 1) (list))))
         (if (not (or (string=? MODE "front") (string=? MODE "redirect"))) (error "mode is front or redirect")
           (let (addr (start-arg "listen"))
