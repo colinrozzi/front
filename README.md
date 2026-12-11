@@ -7,13 +7,15 @@ The front of a host (colinrozzi/host): one Theater actor that owns :443 and :80,
 `front.wisp` is the whole package. Root starts it twice from the same wasm:
 
 - **front** (`arg mode front`): listens with the tcp block's `server_tls`, so every connection is TLS before the front reads a byte. It routes by host and path to `127.0.0.1:<port>`.
-- **redirect** (`arg mode redirect`): plain HTTP. It answers 308 to `https://<host><path>` for the routes' hosts and nothing else. (One actor can't serve TLS and plain HTTP: `server_tls` covers the whole tcp block.)
+- **redirect** (`arg mode redirect`): plain HTTP. It answers 308 to `https://<host><path>` for the routes' hosts and nothing else, with one exception: with `arg acme PORT`, a `GET /.well-known/acme-challenge/<token>` for a routes' host (the token base64url, no query) is proxied to `127.0.0.1:PORT`, the ACME client's HTTP-01 listener, so certificates can renew while the front holds :80. `arg acme -` proxies nothing. (One actor can't serve TLS and plain HTTP: `server_tls` covers the whole tcp block.)
 
 **Args, all required** (a start file can't test for a missing one):
 - `mode`;
 - `listen`;
+- `max-clients`: connections at once from all sources, 1 to 4096 (past it, 503 and closed);
 - `routes` (a count, 1-24);
 - `route-1` .. `route-<routes>`, each `HOST PREFIX PORT ACCESS [HEADER,HEADER...]`.
+- in redirect mode, `acme` (a port, or `-`).
 
 The longest matching prefix of the request's host wins, matching only at a `/`. `ACCESS` is `public` or `private`. Once any route is private, two more args are required: `session-key` (the public half of login.wisp's signing key, hex) and `not-before` (seconds; sessions issued earlier are refused, `0` for none).
 
@@ -40,6 +42,7 @@ The front sets `X-Forwarded-Proto: https`, `X-Forwarded-For` (the peer) and `X-F
 | The service's first byte | 30 s | 504 |
 | Between response chunks | 120 s | closed |
 | Connections from one source (IPv6: one /64) | 16 at once | 503 |
+| Connections from all sources | `max-clients` at once | 503 |
 | Connecting to a service | `connect_timeout_secs` = 1 in the manifest | 502 |
 
 **The 1 s connect deadline matters:** the front's one handler waits on the connect, so a stuck service delays every client by that much. It needs theater #276 in the theater-repl the package runs on (v0.1.66+).
@@ -61,14 +64,15 @@ colin's login, its own package, so the public front holds no keys (lux). It list
 
 - **GET /login:** the form.
 - **POST /login:**
-  - the password is checked with `scrypt-check` against `login/hash`;
-  - the code with `totp-check` (the key handler: the TOTP secret never enters the actor), and it must be a step later than `login/totp-last`, which is then stored durably, so a code works once;
+  - the password is checked with `scrypt-check` against `<dir>/hash`;
+  - the code with `totp-check` (the key handler: the TOTP secret never enters the actor), and it must be a step later than `<dir>/totp-last`, which is then stored durably, so a code works once;
   - on success: 303 to `/` with `__Host-front=v1.<issued>.<expiry>.<nonce>.<sig>`, signed by the key handler over `front-session v1\n<host>\n<issued>\n<expiry>\n<nonce>`.
 - **Cookie flags:** `__Host-`, Secure, HttpOnly, SameSite=Strict, `days` long (1-30).
 - **Rate limit:** at most 5 failures a minute per source (the front's `X-Forwarded-For`), counted before any check; then 429.
 - **/logout:** clears the cookie.
+- **At start:** makes the signing key if it doesn't exist (the key handler never replaces one) and writes its public half to `<dir>/session.pub`, the front's `session-key`, so a host reads it there rather than in the key directory.
 
-**Args, all required:** `listen`, `host`, `key`, `totp`, `days`.
+**Args, all required:** `listen`, `host`, `key`, `totp`, `days`, `dir` (its state directory under the filesystem root, no leading `/`: `var/lib/host/login` under a host's root actor, whose children are rooted at `/`).
 
 **Revoking every session:** raise the front's `not-before`, or make a new key.
 
@@ -90,9 +94,16 @@ colin's login, its own package, so the public front holds no keys (lux). It list
 THEATER_REPL=<theater-repl with bundle, v0.1.58+> tests/test-front
 ```
 
-CI runs it with theater-repl v0.1.67 (for `totp-check`), checked by size and sha256, and with `CONNECT_DEADLINE=1`, so the stalled-connect check runs.
+CI runs it in the flake's dev shell (theater-repl v0.1.88, by sha256) with `CONNECT_DEADLINE=1`, so the stalled-connect check runs: once bundling the sources in the test, and once on the built packages (`FRONT_PACKAGES=<dir>`), as a host runs them. A released package has no messages, so it can't send a start report; with `FRONT_PACKAGES` the test waits for its port instead, and a refused start shows only as never listening.
+
+## Release (experiment 0348)
+
+`front.wasm` and `login.wasm` are built by nix from a tag, reproducibly: `nix build github:colinrozzi/front/vX.Y.Z` gives the same bytes as the release's assets, and CI builds twice and compares (`--rebuild`).
+
+- `bin/build OUT`: bundles each with `theater-repl bundle --manifest package/<name>.toml`, so a package imports only the interfaces its manifest template grants (front: self, tcp, timer; login: self, tcp, timer, random, keys, filesystem). The bundler is the theater-repl release `WISP` names, pinned by sha256 in `flake.nix`.
+- `package/front.toml`, `package/login.toml`: the templates, with `@NAMES@` a host fills in. A host's manifest keeps the same handler types (a missing one fails the spawn) and states every grant. `self` is required: the start file's outcome names the actor.
+- A pushed tag `vX.Y.Z` (colinrozzi's) runs `.github/workflows/release.yml`: it builds with a read-only token, and a separate job publishes the two wasms, their `.sha256` files and the two templates. A release is never replaced.
 
 ## Next
 
-- Plain `theater spawn` once bundle `--manifest` lands.
 - The host PR that runs it on server2 (after 0310). The port opening is colin's approval.

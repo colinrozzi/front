@@ -1,6 +1,8 @@
-# front's tests on every pull request and every push to main: tests/test-* with a pinned
-# theater-repl release, checked by size and sha256 before it runs (tags can move). pull_request
-# only (never pull_request_target), a read-only token and actions pinned by commit, as on field.
+# front's CI, on every pull request and every push to main: build the packages with nix (the pinned
+# theater-repl, WISP and flake.nix) and check the build is reproducible; then tests/test-* in the
+# dev shell (the same pinned theater-repl and binaryen), once on sources bundled in the test and once
+# on the built packages, as a host runs them. pull_request only (never pull_request_target), a
+# read-only token and actions pinned by commit, as on field-node.
 name: tests
 on:
   pull_request:
@@ -9,45 +11,55 @@ on:
 permissions:
   contents: read
 env:
-  # bundle and start args (v0.1.58+), and theater #276's connect deadline (v0.1.66, theater
-  # 5d2d98e), so the stalled-connect check runs rather than skips (lux's go-live condition)
-  THEATER_REPL_VERSION: v0.1.67
-  THEATER_REPL_SHA256: 091787257aa5c362a1ea591ac3892269253d96cf796191780e60d2dda8a7f7f8
-  THEATER_REPL_SIZE: "39235096"
-  # and totp-check for login.wisp (v0.1.67, wisp #179)
+  # theater #276's connect deadline is in the pinned theater-repl, so the stalled-connect check runs
+  # rather than skips (lux's go-live condition)
   CONNECT_DEADLINE: "1"
 jobs:
-  tests:
+  build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: theater-repl, pinned
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - name: the pinned wisp is the one WISP names
+        run: grep -q "releases/download/$(tr -d '[:space:]' < WISP)/theater-repl-linux-x86_64" flake.nix
+      - name: build, then build again and compare (nix --rebuild fails on any byte that differs)
         run: |
-          set -eu
-          url="https://github.com/colinrozzi/wisp/releases/download/$THEATER_REPL_VERSION/theater-repl-linux-x86_64"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/theater-repl" "$url"
-          size=$(stat -c %s "$RUNNER_TEMP/theater-repl")
-          [ "$size" = "$THEATER_REPL_SIZE" ] || { echo "theater-repl is $size bytes, not $THEATER_REPL_SIZE"; exit 1; }
-          echo "$THEATER_REPL_SHA256  $RUNNER_TEMP/theater-repl" | sha256sum -c -
-          chmod +x "$RUNNER_TEMP/theater-repl"
-          echo "THEATER_REPL=$RUNNER_TEMP/theater-repl" >> "$GITHUB_ENV"
-      # wasm-merge: v0.1.66's bundle composes the actor with granite-crypto through binaryen's
-      # wasm-merge (wisp's README). binaryen's own release, the version nixpkgs has, checked by sha256.
-      - name: wasm-merge (binaryen 129), pinned
-        run: |
-          set -eu
-          url="https://github.com/WebAssembly/binaryen/releases/download/version_129/binaryen-version_129-x86_64-linux.tar.gz"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/binaryen.tar.gz" "$url"
-          echo "50b9fa62b9abea752da92ec57e0c555fee578760cd237c40107957715d2976ba  $RUNNER_TEMP/binaryen.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/binaryen.tar.gz" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/binaryen-version_129/bin" >> "$GITHUB_PATH"
+          nix build .#front -L
+          nix build .#front --rebuild
+          cat result/*.sha256
+          mkdir dist && cp result/* dist/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: front
+          path: dist/
+          if-no-files-found: error
+
+  tests:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        packages: [bundled-here, released]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: front
+          path: dist
       - name: tests
         run: |
           set -u
+          [ "${{ matrix.packages }}" = released ] && export FRONT_PACKAGES=$PWD/dist
           failed=0
           for t in tests/test-*; do
-            echo "::group::$t"; "$t" || failed=1; echo "::endgroup::"
+            echo "::group::$t"; nix develop -c timeout 900 "$t" || failed=1; echo "::endgroup::"
           done
           exit $failed

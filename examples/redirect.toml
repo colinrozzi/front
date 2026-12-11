@@ -1,8 +1,12 @@
 # :80 for the same hosts: 308 to https, nothing else. No TLS block, no connect.
+# Every capability is stated, the ones it needs nothing from empty: a block left out keeps the
+# spawner's grant (a host's root holds front-session, the login's), so a copy of this must keep them.
 name = "front-redirect"
 version = "0.1.0"
 package = "/var/lib/host/packages/front.wasm"
-initial_state = "start front.wisp\narg mode redirect\narg listen 0.0.0.0:80\narg routes 1\narg route-1 colinrozzi.com / 8080 public"
+initial_state = "start front.wisp\narg mode redirect\narg listen 0.0.0.0:80\narg max-clients 256\narg acme -\narg routes 1\narg route-1 colinrozzi.com / 8080 public"
+[[handler]]
+type = "self"
 [[handler]]
 type = "tcp"
 allowed_listen = ["0.0.0.0:80"]
@@ -10,3 +14,28 @@ allowed_connect = []
 max_connections = 256
 [[handler]]
 type = "timer"
+[[handler]]
+type = "filesystem"
+path = "/"
+[[handler]]
+type = "process"
+allowed_programs = []
+max_processes = 0
+[[handler]]
+type = "keys"
+keys = []
+[[handler]]
+type = "message-server"
+senders = []
+[[handler]]
+type = "lifecycle"
+[permission_policy.file_system]
+type = "restrict"
+[permission_policy.file_system.config]
+read = false
+write = false
+execute = false
+allowed_paths = []
+write_paths = []
+[permission_policy.runtime]
+type = "disallow"

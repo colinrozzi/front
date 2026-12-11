@@ -14,7 +14,7 @@
 ; nothing else reaches this port), as root keys sources: IPv4 per address, IPv4-mapped as IPv4,
 ; IPv6 per /64. At most 1024 sources are tracked; past that, new ones get 429 until entries expire.
 ; Args, all required: listen, host (the cookie's host), key (the signing key's name), totp (the
-; TOTP secret's name), days (the cookie's life, 1 to 30).
+; TOTP secret's name), days (the cookie's life, 1 to 30), dir (its state: <dir>/hash, <dir>/totp-last).
 (event-buffer 64)
 (tcp-set-write-timeout 10000)
 
@@ -74,6 +74,9 @@
 (define KEY (start-arg "key"))
 (define TOTP (start-arg "totp"))
 (define DAYS (str->num (start-arg "days")))
+; its state directory under the filesystem root, no leading / ("login" in the tests,
+; "var/lib/host/login" under a host's root actor, whose children are rooted at "/")
+(define DIR (start-arg "dir"))
 
 ; ── form decoding ───────────────────────────────────────────────────────────
 (define hexval (lambda (c)
@@ -152,8 +155,8 @@
       (begin (vector-set! GLOBAL 0 1) (vector-set! GLOBAL 1 t))))))
 
 ; ── the login ───────────────────────────────────────────────────────────────
-(define last-step (lambda () (match (fs-read-text "login/totp-last") ((ok s) (str->u64 (trim s))) ((err e) 0u64))))
-(define hash-line (lambda () (match (fs-read-text "login/hash") ((ok s) (trim s)) ((err e) ""))))
+(define last-step (lambda () (match (fs-read-text (string-append DIR "/totp-last")) ((ok s) (str->u64 (trim s))) ((err e) 0u64))))
+(define hash-line (lambda () (match (fs-read-text (string-append DIR "/hash")) ((ok s) (trim s)) ((err e) ""))))
 (define nonce (lambda () (match (random-bytes 16) ((ok b) (substring (sha256 (bytes->string b)) 0 32)) ((err e) ""))))
 ; a signed cookie value for now, or "" if signing failed
 (define session (lambda ()
@@ -174,7 +177,7 @@
       (let (pw-ok (scrypt-check password line))
         (let (step (match (totp-check TOTP code) ((ok s) s) ((err e) 0u64)))
           (if (or (not pw-ok) (not (< (last-step) step))) "wrong password or code"
-            (match (fs-write-durable "login/totp-last" (u64->str step))
+            (match (fs-write-durable (string-append DIR "/totp-last") (u64->str step))
               ((err e) "the login could not be saved")
               ((ok x) "")))))))))
 
@@ -244,6 +247,13 @@
         ((none) 0))
       (expire (cdr cids) t)))))
 (define on-tick (lambda (name) (expire (map-keys CL) (now))))
+
+; the session key: made here if it doesn't exist yet (the key handler never replaces one), and its
+; public half kept in <dir>/session.pub, so a host can put it in the front's session-key without
+; anyone reading the key directory
+(match (match (key-public KEY) ((ok p) (ok p)) ((err e) (key-new KEY)))
+  ((ok p) (fs-write (string-append DIR "/session.pub") (string-append p "\n")))
+  ((err x) (error (string-append "no session key " KEY ": " x))))
 
 (if (or (< DAYS 1) (< 30 DAYS)) (error "days is the cookie's life, 1 to 30")
   (begin (set-interval "sweep" 1000) (tcp-listen (start-arg "listen"))))

@@ -8,6 +8,8 @@
 #   - SSE streams: the first event arrives before the service has finished
 #   - limits: a silent client gets 408 in about HEAD-MS; a big head 431; a silent service 504
 #   - the redirect mode: 308 to https for a served host, 421 otherwise, plain HTTP
+#   - the redirect mode's ACME challenges: GET /.well-known/acme-challenge/<token> to the acme port,
+#     nothing else (another method, a token with a dot, slash or query, another prefix)
 #   - the login (login.wisp beside the front): a private route without a session (303 to /login, a
 #     POST 401); logging in through the front (a wrong password 401; the right password and code
 #     303 with a cookie; the same code again 401); with the session, the service gets
@@ -18,20 +20,27 @@
 #   - a service with a full accept queue: 502 within connect_timeout_secs, and others are answered
 #     meanwhile (with CONNECT_DEADLINE=1, as CI sets: needs theater #276 in the theater-repl,
 #     v0.1.66+; without it the connect hangs and stalls the front, which is the point)
-#   - a 17th connection from one source gets 503
+#   - a 17th connection from one source gets 503, and past max-clients one from any source
 #   THEATER_REPL=<a theater-repl with bundle> (v0.1.58+)  OPENSSL=<openssl> (default: via nix shell)
+#   FRONT_PACKAGES=<dir with bin/build's front.wasm and login.wasm> (default: bundled here)
 set -u
 H=$(cd "$(dirname "$0")/.." && pwd); TR=${THEATER_REPL:-theater-repl}
 "$TR" bundle --help >/dev/null 2>&1 || { echo "test-front: skipped (this theater-repl has no bundle; v0.1.58+)"; exit 0; }
 OPENSSL=${OPENSSL:-}
 [ -n "$OPENSSL" ] || if command -v openssl >/dev/null; then OPENSSL=openssl; else OPENSSL="nix shell nixpkgs#openssl -c openssl"; fi
 free() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
-T=$(mktemp -d); P=$(free); F=$(free); R=$(free); A=$(free); B=$(free); FULL=$(free); LG=$(free); NB=$(free)
+T=$(mktemp -d); P=$(free); F=$(free); R=$(free); A=$(free); B=$(free); FULL=$(free); LG=$(free); NB=$(free); CAP=$(free)
 trap '"$TR" -p "$P" down >/dev/null 2>&1; kill $(jobs -p) 2>/dev/null; rm -rf "${T:?}"' EXIT
 mkdir -p "$T/root/login" "$T/pkg" "$T/keys"; chmod 700 "$T/keys"
 cp "$H/front.wisp" "$H/login.wisp" "$T/pkg/"
-"$TR" bundle "$T/front" "$T/pkg" front.wisp >/dev/null || { echo "test-front: FAILED (bundle)"; exit 1; }
-"$TR" bundle "$T/login" "$T/pkg" login.wisp >/dev/null || { echo "test-front: FAILED (bundle login)"; exit 1; }
+# FRONT_PACKAGES=DIR: the released packages (bin/build's front.wasm and login.wasm, bundled against
+# package/'s manifests), as a host runs them; else bundled here with every import
+if [ -n "${FRONT_PACKAGES:-}" ]; then
+  cp "$FRONT_PACKAGES/front.wasm" "$FRONT_PACKAGES/login.wasm" "$T/" || { echo "test-front: FAILED (no packages in $FRONT_PACKAGES)"; exit 1; }
+else
+  "$TR" bundle "$T/front" "$T/pkg" front.wisp >/dev/null || { echo "test-front: FAILED (bundle)"; exit 1; }
+  "$TR" bundle "$T/login" "$T/pkg" login.wisp >/dev/null || { echo "test-front: FAILED (bundle login)"; exit 1; }
+fi
 $OPENSSL req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=front.test \
   -addext "subjectAltName=DNS:front.test,DNS:other.test" -keyout "$T/key.pem" -out "$T/cert.pem" >/dev/null 2>&1 \
   || { echo "test-front: FAILED (test certificate)"; exit 1; }
@@ -76,6 +85,8 @@ S=$("$TR" -p "$P" new boot)
 "$TR" -p "$P" eval "$S" '(msg-register)' >/dev/null
 "$TR" -p "$P" eval "$S" '(define on-message (lambda (e) (bytes->string (car e))))' >/dev/null
 ME=$("$TR" -p "$P" eval "$S" '(self)' | tail -1 | tr -d '"')
+# each start file's report line (none for a released package: it has no messages)
+REPORT="report $ME\\n"; [ -z "${FRONT_PACKAGES:-}" ] || REPORT=
 # the login's test secrets: a signing key, a TOTP secret (RFC 6238's) and a password hash
 SKEY=$("$TR" -p "$P" eval "$S" '(match (key-new "front-session") ((ok p) p) ((err e) e))' | tail -1 | tr -d '"')
 printf 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' > "$T/keys/front-totp"; mv "$T/keys/front-totp" "$T/keys/front-totp.totp"; chmod 600 "$T/keys/front-totp.totp"
@@ -84,21 +95,32 @@ printf 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' > "$T/keys/front-totp"; mv "$T/keys/fr
 # manifest NAME MODE LISTEN TLS(0/1) NOT-BEFORE ROUTES...: the package with explicit grants and nothing else
 manifest() {
   local name=$1 mode=$2 listen=$3 tls=$4 nb=$5; shift 5
-  local args="start front.wisp\\nreport $ME\\narg mode $mode\\narg listen $listen\\narg session-key $SKEY\\narg not-before $nb\\narg routes $#" i=1
+  local args="start front.wisp\\n${REPORT}arg mode $mode\\narg listen $listen\\narg session-key $SKEY\\narg not-before $nb\\narg acme $A\\narg max-clients ${MAXC:-64}\\narg routes $#" i=1
   for r in "$@"; do args="$args\\narg route-$i $r"; i=$((i + 1)); done
   {
     printf 'name = "%s"\nversion = "0.1.0"\npackage = "%s"\ninitial_state = "%s"\n' "$name" "$T/front.wasm" "$args"
     printf '[[handler]]\ntype = "tcp"\nallowed_listen = ["%s"]\nallowed_connect = ["127.0.0.1:%s", "127.0.0.1:%s", "127.0.0.1:%s", "127.0.0.1:%s"]\nmax_connections = 64\nconnect_timeout_secs = 1\n' "$listen" "$A" "$B" "$FULL" "$LG"
     [ "$tls" = 1 ] && printf '[handler.server_tls]\nenabled = true\ncert = "%s"\nkey = "%s"\nauto_handshake = true\n' "$T/cert.pem" "$T/key.pem"
-    printf '[[handler]]\ntype = "timer"\n'
+    printf '[[handler]]\ntype = "timer"\n[[handler]]\ntype = "self"\n'
   } > "$T/$name.toml"
 }
-# spawn NAME: start the package, then wait for its start report; prints the report (or the spawn error)
+# spawn NAME: start the package, then wait for its start report; prints the report (or the spawn error).
+# A released package imports only what its manifest grants, so it has no messages to report with:
+# then it is ready when its listen address (the manifest's allowed_listen) answers, failed if it
+# doesn't within 10 s
 spawn() {
   local r id i
   r=$("$TR" -p "$P" eval "$S" "(spawn-actor \"$T/$1.toml\")" 2>&1 | tail -1)
   id=$(printf '%s' "$r" | grep -oE '[0-9a-f]{8}-[0-9a-f-]{27}' | head -1)
   [ -n "$id" ] || { echo "$r"; return; }
+  if [ -n "${FRONT_PACKAGES:-}" ]; then
+    local port; port=$(grep -m1 -oE 'allowed_listen = \["127\.0\.0\.1:[0-9]+' "$T/$1.toml" | grep -oE '[0-9]+$')
+    for i in $(seq 1 40); do
+      python3 -c "import socket,sys; socket.create_connection(('127.0.0.1', $port), 1).close()" 2>/dev/null \
+        && { echo "start ready $id"; return; }; sleep 0.25
+    done
+    echo "start failed $id (nothing listens on $port)"; return
+  fi
   for i in $(seq 1 40); do
     r=$("$TR" -p "$P" read "$S" --after 0 2>/dev/null | grep -E "start (ready|failed) $id" | tail -1)
     [ -n "$r" ] && { echo "$r"; return; }; sleep 0.25
@@ -110,7 +132,7 @@ cat > "$T/login.toml" <<M
 name = "login"
 version = "0.1.0"
 package = "$T/login.wasm"
-initial_state = "start login.wisp\\nreport $ME\\narg listen 127.0.0.1:$LG\\narg host front.test\\narg key front-session\\narg totp front-totp\\narg days 7"
+initial_state = "start login.wisp\\n${REPORT}arg listen 127.0.0.1:$LG\\narg host front.test\\narg key front-session\\narg totp front-totp\\narg days 7\\narg dir login"
 [[handler]]
 type = "tcp"
 allowed_listen = ["127.0.0.1:$LG"]
@@ -126,8 +148,13 @@ keys = ["front-session", "front-totp"]
 [[handler]]
 type = "filesystem"
 path = "$T/root"
+[[handler]]
+type = "self"
 M
 ST=$(spawn login); case "$ST" in *"start ready"*) ;; *) echo "test-front: FAILED (the login did not start: $ST)"; exit 1;; esac
+# it writes its signing key's public half (the key existed, so it is kept, not replaced)
+[ "$(cat "$T/root/login/session.pub" 2>/dev/null)" = "$SKEY" ] \
+  || { echo "test-front: FAILED (login/session.pub is not the session key's public half)"; exit 1; }
 ROUTES=("front.test / $A public" "front.test /b $B public" "front.test /pass $A public Cookie,Authorization" "other.test / $B public" "front.test /full $FULL public"
         "front.test /login $LG public" "front.test /logout $LG public" "front.test /personal $A private Cookie" "other.test /personal $A private")
 manifest front front "127.0.0.1:$F" 1 0 "${ROUTES[@]}"; ST=$(spawn front)
@@ -137,12 +164,16 @@ case "$ST" in *"start ready"*) ;; *) echo "test-front: FAILED (the redirect did 
 # a front whose not-before is in the future: every session so far is refused
 manifest late front "127.0.0.1:$NB" 1 "$(( $(date +%s) + 3600 ))" "front.test /personal $A private"; ST=$(spawn late)
 case "$ST" in *"start ready"*) ;; *) echo "test-front: FAILED (the not-before front did not start: $ST)"; exit 1;; esac
+# a front that takes 4 connections in all, from any sources
+MAXC=4 manifest capped front "127.0.0.1:$CAP" 1 0 "front.test / $A public"; ST=$(spawn capped)
+case "$ST" in *"start ready"*) ;; *) echo "test-front: FAILED (the capped front did not start: $ST)"; exit 1;; esac
 manifest badport front "127.0.0.1:$(free)" 1 0 "front.test / 99999 public"; BAD=$(spawn badport)
 for i in $(seq 1 40); do ss -ltn | grep -q ":$F " && ss -ltn | grep -q ":$R " && break; sleep 0.25; done
 
-CONNECT_DEADLINE=${CONNECT_DEADLINE:-0} python3 -I - "$F" "$R" "$T/cert.pem" "$NB" "$BAD" "$FULL" "$LG" <<'PY'
+FRONT_PACKAGES=${FRONT_PACKAGES:-} CONNECT_DEADLINE=${CONNECT_DEADLINE:-0} python3 -I - "$F" "$R" "$T/cert.pem" "$NB" "$BAD" "$FULL" "$LG" "$CAP" <<'PY'
 import json, socket, ssl, sys, threading, time
 front, redir, cert, late, bad, full, login = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), sys.argv[5], int(sys.argv[6]), int(sys.argv[7])
+capped = int(sys.argv[8])
 fails = []
 def check(name, cond, info=""):
     print(("ok   " if cond else "FAIL ") + name + ("" if cond else f"  ({info!r})"[:300]))
@@ -249,6 +280,19 @@ else:
   for c in fill: c.close()
   stuck.close()
 
+# in all: past max-clients (4 here), a connection from a new source gets 503 too; released, it works
+def conn_from(src, port):
+    s = socket.create_connection(("127.0.0.1", port), timeout=15, source_address=(src, 0))
+    return ctx.wrap_socket(s, server_hostname="front.test")
+held = [conn_from(a, capped) for a in ("127.0.0.1", "127.0.0.1", "127.0.0.2", "127.0.0.2")]
+time.sleep(0.3)
+s = conn_from("127.0.0.3", capped); r = read_all(s); s.close()
+check("past max-clients, a new source gets 503", status(r).startswith("HTTP/1.1 503") and b"too many connections\n" in r, r[:120])
+held[0].close(); time.sleep(0.5)
+s = conn_from("127.0.0.3", capped); s.sendall(b"GET /in-all HTTP/1.1\r\nHost: front.test\r\n\r\n"); r = read_all(s); s.close()
+check("one released, the new source is served", echo(r).get("path") == "/in-all", r[:120])
+for c in held[1:]: c.close()
+
 # per source: 16 connections at once, the 17th gets 503; released, a new one works
 held = [conn() for _ in range(16)]
 time.sleep(0.3)
@@ -264,6 +308,16 @@ r = plain(b"GET /x?y=1 HTTP/1.1\r\nHost: front.test\r\n\r\n")
 check("redirect: 308 to https, same host and path", status(r).startswith("HTTP/1.1 308") and b"Location: https://front.test/x?y=1\r\n" in r, r[:200])
 check("redirect: an unknown host gets 421, no Location", status(plain(b"GET / HTTP/1.1\r\nHost: evil.test\r\n\r\n")).startswith("HTTP/1.1 421"))
 check("redirect: nothing is proxied", b"path" not in plain(b"GET /hello HTTP/1.1\r\nHost: front.test\r\n\r\n"))
+# HTTP-01: a GET of /.well-known/acme-challenge/<token> for a served host goes to the acme port
+# (the echo stub here), nothing else does
+r = plain(b"GET /.well-known/acme-challenge/tok_EN-123 HTTP/1.1\r\nHost: front.test\r\n\r\n")
+check("redirect: an ACME challenge is proxied to the acme port", echo(r).get("path") == "/.well-known/acme-challenge/tok_EN-123", r[:200])
+r = plain(b"POST /.well-known/acme-challenge/tok HTTP/1.1\r\nHost: front.test\r\nContent-Length: 0\r\n\r\n")
+check("redirect: a POST to a challenge path is redirected, not proxied", status(r).startswith("HTTP/1.1 308") and b"path" not in r, r[:200])
+for path in (b"/.well-known/acme-challenge/", b"/.well-known/acme-challenge/a.b", b"/.well-known/acme-challenge/a/b", b"/.well-known/acme-challenge/a?b=1", b"/.well-known/acme-challenge-x/a"):
+    r = plain(b"GET " + path + b" HTTP/1.1\r\nHost: front.test\r\n\r\n")
+    check(f"redirect: {path.decode()} is not proxied", b"path" not in r and status(r).startswith("HTTP/1.1 308"), r[:200])
+check("redirect: a challenge for an unknown host gets 421", status(plain(b"GET /.well-known/acme-challenge/tok HTTP/1.1\r\nHost: evil.test\r\n\r\n")).startswith("HTTP/1.1 421"))
 
 # ── the login ──
 import hmac, hashlib, struct, re
@@ -319,7 +373,11 @@ while n < 40:
     got = direct(f"10.0.{n // 200}.{n % 200 + 1}"); n += 1
     if "429" in got: break
 check("30 failures a minute from all sources, then 429 for everyone", "429" in got and n < 25, (n, got))
-check("a bad route refuses the start, naming it", "route-1: bad port" in bad, bad)
+if os.environ.get("FRONT_PACKAGES"):
+    # a released package has no messages to report with, so only that it never listened
+    check("a bad route refuses the start", bad.startswith("start failed"), bad)
+else:
+    check("a bad route refuses the start, naming it", "route-1: bad port" in bad, bad)
 print("test-front: " + ("ok" if not fails else f"{len(fails)} FAILED"))
 sys.exit(1 if fails else 0)
 PY
