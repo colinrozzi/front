@@ -1,0 +1,32 @@
+# front.wasm's manifest template: the package is bundled against this file (`bundle --manifest`),
+# so it imports exactly these handlers' interfaces (tcp, timer; ed25519 verify is granite-crypto,
+# composed in). A host writes its own manifest from it, the same handler types (a missing one fails
+# the spawn), every grant stated, the @NAMES@ filled in. Both modes run this one package:
+#   front     @LISTEN@ the public TLS address (0.0.0.0:443); @CONNECT@ each route's 127.0.0.1:PORT;
+#             server_tls with @CERT@ and @TLSKEY@ (under a host's root actor, root's own: theater
+#             requires a child's to be its spawner's exactly); the args as README says
+#   redirect  @LISTEN@ the plain address (0.0.0.0:80); allowed_connect = []; no server_tls block
+#   @PACKAGE@ where the host put front.wasm
+name = "front"
+version = "0.1.0"
+package = "@PACKAGE@"
+initial_state = "start front.wisp\narg mode front\narg listen @LISTEN@\narg session-key @SESSION_KEY@\narg not-before @NOT_BEFORE@\narg routes 1\narg route-1 @HOST@ / @PORT@ public"
+
+[[handler]]
+# the start file's outcome names the actor (wisp's actor-main): without it the start traps
+type = "self"
+
+[[handler]]
+type = "tcp"
+allowed_listen = ["@LISTEN@"]
+allowed_connect = ["@CONNECT@"]
+# the handler's own cap and deadlines, under the front's (README, "Limits"); connect_timeout_secs 1
+# keeps a stuck service from stalling every client
+max_connections = 256
+idle_timeout_secs = 120
+connect_timeout_secs = 1
+server_tls = { enabled = true, cert = "@CERT@", key = "@TLSKEY@", auto_handshake = true }
+
+[[handler]]
+# the deadline sweep, and the start file runs on it
+type = "timer"

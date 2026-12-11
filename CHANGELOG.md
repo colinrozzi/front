@@ -1,0 +1,11 @@
+# Changelog
+
+## v0.1.0 (experiment 0348)
+
+The first release: `front.wasm` (both modes) and `login.wasm`, each bundled against its manifest
+template in `package/` with theater-repl v0.1.88, built reproducibly by nix (`flake.nix`).
+
+- login.wisp takes `arg dir`, its state directory, so a host's root actor can root it at `/` and
+  limit it to `var/lib/host/login` (it read `login/` under its root before).
+- The manifests carry a `self` handler, which a start file's outcome needs.
+- tests/test-front runs against the built packages too (`FRONT_PACKAGES`).

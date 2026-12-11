@@ -1,0 +1,48 @@
+# login.wasm's manifest template: the package is bundled against this file (`bundle --manifest`),
+# so it imports exactly these handlers' interfaces (scrypt and sha256 are granite-crypto, composed
+# in). A host writes its own from it, every grant stated, the @NAMES@ filled in:
+#   @PACKAGE@  where the host put login.wasm
+#   @LISTEN@   loopback only (127.0.0.1:8090): the front is the only way in
+#   @HOST@     the cookie's host
+#   @KEY@      the session signing key's name (the front's session-key is its public half)
+#   @TOTP@     the TOTP secret's name (the key handler checks codes; the secret never enters the actor)
+#   @STATE@    the filesystem handler's root ("/" under a host's root actor)
+#   @DIR@      its state under @STATE@, no leading / (var/lib/host/login): hash, totp-last
+name = "login"
+version = "0.1.0"
+package = "@PACKAGE@"
+initial_state = "start login.wisp\narg listen @LISTEN@\narg host @HOST@\narg key @KEY@\narg totp @TOTP@\narg days 7\narg dir @DIR@"
+
+[[handler]]
+# the start file's outcome names the actor (wisp's actor-main): without it the start traps
+type = "self"
+
+[[handler]]
+type = "tcp"
+allowed_listen = ["@LISTEN@"]
+allowed_connect = []
+max_connections = 32
+
+[[handler]]
+type = "timer"
+
+[[handler]]
+# the session nonce
+type = "random"
+
+[[handler]]
+type = "keys"
+keys = ["@KEY@", "@TOTP@"]
+
+[[handler]]
+type = "filesystem"
+path = "@STATE@"
+
+[permission_policy.file_system]
+type = "restrict"
+[permission_policy.file_system.config]
+read = true
+write = true
+execute = false
+allowed_paths = ["/@DIR@"]
+write_paths = ["/@DIR@"]

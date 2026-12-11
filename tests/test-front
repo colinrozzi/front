@@ -20,6 +20,7 @@
 #     v0.1.66+; without it the connect hangs and stalls the front, which is the point)
 #   - a 17th connection from one source gets 503
 #   THEATER_REPL=<a theater-repl with bundle> (v0.1.58+)  OPENSSL=<openssl> (default: via nix shell)
+#   FRONT_PACKAGES=<dir with bin/build's front.wasm and login.wasm> (default: bundled here)
 set -u
 H=$(cd "$(dirname "$0")/.." && pwd); TR=${THEATER_REPL:-theater-repl}
 "$TR" bundle --help >/dev/null 2>&1 || { echo "test-front: skipped (this theater-repl has no bundle; v0.1.58+)"; exit 0; }
@@ -30,8 +31,14 @@ T=$(mktemp -d); P=$(free); F=$(free); R=$(free); A=$(free); B=$(free); FULL=$(fr
 trap '"$TR" -p "$P" down >/dev/null 2>&1; kill $(jobs -p) 2>/dev/null; rm -rf "${T:?}"' EXIT
 mkdir -p "$T/root/login" "$T/pkg" "$T/keys"; chmod 700 "$T/keys"
 cp "$H/front.wisp" "$H/login.wisp" "$T/pkg/"
-"$TR" bundle "$T/front" "$T/pkg" front.wisp >/dev/null || { echo "test-front: FAILED (bundle)"; exit 1; }
-"$TR" bundle "$T/login" "$T/pkg" login.wisp >/dev/null || { echo "test-front: FAILED (bundle login)"; exit 1; }
+# FRONT_PACKAGES=DIR: the released packages (bin/build's front.wasm and login.wasm, bundled against
+# package/'s manifests), as a host runs them; else bundled here with every import
+if [ -n "${FRONT_PACKAGES:-}" ]; then
+  cp "$FRONT_PACKAGES/front.wasm" "$FRONT_PACKAGES/login.wasm" "$T/" || { echo "test-front: FAILED (no packages in $FRONT_PACKAGES)"; exit 1; }
+else
+  "$TR" bundle "$T/front" "$T/pkg" front.wisp >/dev/null || { echo "test-front: FAILED (bundle)"; exit 1; }
+  "$TR" bundle "$T/login" "$T/pkg" login.wisp >/dev/null || { echo "test-front: FAILED (bundle login)"; exit 1; }
+fi
 $OPENSSL req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=front.test \
   -addext "subjectAltName=DNS:front.test,DNS:other.test" -keyout "$T/key.pem" -out "$T/cert.pem" >/dev/null 2>&1 \
   || { echo "test-front: FAILED (test certificate)"; exit 1; }
@@ -76,6 +83,8 @@ S=$("$TR" -p "$P" new boot)
 "$TR" -p "$P" eval "$S" '(msg-register)' >/dev/null
 "$TR" -p "$P" eval "$S" '(define on-message (lambda (e) (bytes->string (car e))))' >/dev/null
 ME=$("$TR" -p "$P" eval "$S" '(self)' | tail -1 | tr -d '"')
+# each start file's report line (none for a released package: it has no messages)
+REPORT="report $ME\\n"; [ -z "${FRONT_PACKAGES:-}" ] || REPORT=
 # the login's test secrets: a signing key, a TOTP secret (RFC 6238's) and a password hash
 SKEY=$("$TR" -p "$P" eval "$S" '(match (key-new "front-session") ((ok p) p) ((err e) e))' | tail -1 | tr -d '"')
 printf 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' > "$T/keys/front-totp"; mv "$T/keys/front-totp" "$T/keys/front-totp.totp"; chmod 600 "$T/keys/front-totp.totp"
@@ -84,21 +93,32 @@ printf 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' > "$T/keys/front-totp"; mv "$T/keys/fr
 # manifest NAME MODE LISTEN TLS(0/1) NOT-BEFORE ROUTES...: the package with explicit grants and nothing else
 manifest() {
   local name=$1 mode=$2 listen=$3 tls=$4 nb=$5; shift 5
-  local args="start front.wisp\\nreport $ME\\narg mode $mode\\narg listen $listen\\narg session-key $SKEY\\narg not-before $nb\\narg routes $#" i=1
+  local args="start front.wisp\\n${REPORT}arg mode $mode\\narg listen $listen\\narg session-key $SKEY\\narg not-before $nb\\narg routes $#" i=1
   for r in "$@"; do args="$args\\narg route-$i $r"; i=$((i + 1)); done
   {
     printf 'name = "%s"\nversion = "0.1.0"\npackage = "%s"\ninitial_state = "%s"\n' "$name" "$T/front.wasm" "$args"
     printf '[[handler]]\ntype = "tcp"\nallowed_listen = ["%s"]\nallowed_connect = ["127.0.0.1:%s", "127.0.0.1:%s", "127.0.0.1:%s", "127.0.0.1:%s"]\nmax_connections = 64\nconnect_timeout_secs = 1\n' "$listen" "$A" "$B" "$FULL" "$LG"
     [ "$tls" = 1 ] && printf '[handler.server_tls]\nenabled = true\ncert = "%s"\nkey = "%s"\nauto_handshake = true\n' "$T/cert.pem" "$T/key.pem"
-    printf '[[handler]]\ntype = "timer"\n'
+    printf '[[handler]]\ntype = "timer"\n[[handler]]\ntype = "self"\n'
   } > "$T/$name.toml"
 }
-# spawn NAME: start the package, then wait for its start report; prints the report (or the spawn error)
+# spawn NAME: start the package, then wait for its start report; prints the report (or the spawn error).
+# A released package imports only what its manifest grants, so it has no messages to report with:
+# then it is ready when its listen address (the manifest's allowed_listen) answers, failed if it
+# doesn't within 10 s
 spawn() {
   local r id i
   r=$("$TR" -p "$P" eval "$S" "(spawn-actor \"$T/$1.toml\")" 2>&1 | tail -1)
   id=$(printf '%s' "$r" | grep -oE '[0-9a-f]{8}-[0-9a-f-]{27}' | head -1)
   [ -n "$id" ] || { echo "$r"; return; }
+  if [ -n "${FRONT_PACKAGES:-}" ]; then
+    local port; port=$(grep -m1 -oE 'allowed_listen = \["127\.0\.0\.1:[0-9]+' "$T/$1.toml" | grep -oE '[0-9]+$')
+    for i in $(seq 1 40); do
+      python3 -c "import socket,sys; socket.create_connection(('127.0.0.1', $port), 1).close()" 2>/dev/null \
+        && { echo "start ready $id"; return; }; sleep 0.25
+    done
+    echo "start failed $id (nothing listens on $port)"; return
+  fi
   for i in $(seq 1 40); do
     r=$("$TR" -p "$P" read "$S" --after 0 2>/dev/null | grep -E "start (ready|failed) $id" | tail -1)
     [ -n "$r" ] && { echo "$r"; return; }; sleep 0.25
@@ -110,7 +130,7 @@ cat > "$T/login.toml" <<M
 name = "login"
 version = "0.1.0"
 package = "$T/login.wasm"
-initial_state = "start login.wisp\\nreport $ME\\narg listen 127.0.0.1:$LG\\narg host front.test\\narg key front-session\\narg totp front-totp\\narg days 7"
+initial_state = "start login.wisp\\n${REPORT}arg listen 127.0.0.1:$LG\\narg host front.test\\narg key front-session\\narg totp front-totp\\narg days 7\\narg dir login"
 [[handler]]
 type = "tcp"
 allowed_listen = ["127.0.0.1:$LG"]
@@ -126,6 +146,8 @@ keys = ["front-session", "front-totp"]
 [[handler]]
 type = "filesystem"
 path = "$T/root"
+[[handler]]
+type = "self"
 M
 ST=$(spawn login); case "$ST" in *"start ready"*) ;; *) echo "test-front: FAILED (the login did not start: $ST)"; exit 1;; esac
 ROUTES=("front.test / $A public" "front.test /b $B public" "front.test /pass $A public Cookie,Authorization" "other.test / $B public" "front.test /full $FULL public"
@@ -140,7 +162,7 @@ case "$ST" in *"start ready"*) ;; *) echo "test-front: FAILED (the not-before fr
 manifest badport front "127.0.0.1:$(free)" 1 0 "front.test / 99999 public"; BAD=$(spawn badport)
 for i in $(seq 1 40); do ss -ltn | grep -q ":$F " && ss -ltn | grep -q ":$R " && break; sleep 0.25; done
 
-CONNECT_DEADLINE=${CONNECT_DEADLINE:-0} python3 -I - "$F" "$R" "$T/cert.pem" "$NB" "$BAD" "$FULL" "$LG" <<'PY'
+FRONT_PACKAGES=${FRONT_PACKAGES:-} CONNECT_DEADLINE=${CONNECT_DEADLINE:-0} python3 -I - "$F" "$R" "$T/cert.pem" "$NB" "$BAD" "$FULL" "$LG" <<'PY'
 import json, socket, ssl, sys, threading, time
 front, redir, cert, late, bad, full, login = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), sys.argv[5], int(sys.argv[6]), int(sys.argv[7])
 fails = []
@@ -319,7 +341,11 @@ while n < 40:
     got = direct(f"10.0.{n // 200}.{n % 200 + 1}"); n += 1
     if "429" in got: break
 check("30 failures a minute from all sources, then 429 for everyone", "429" in got and n < 25, (n, got))
-check("a bad route refuses the start, naming it", "route-1: bad port" in bad, bad)
+if os.environ.get("FRONT_PACKAGES"):
+    # a released package has no messages to report with, so only that it never listened
+    check("a bad route refuses the start", bad.startswith("start failed"), bad)
+else:
+    check("a bad route refuses the start, naming it", "route-1: bad port" in bad, bad)
 print("test-front: " + ("ok" if not fails else f"{len(fails)} FAILED"))
 sys.exit(1 if fails else 0)
 PY

@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# bin/build OUT — bundle front.wasm and login.wasm into OUT/, each against its manifest template in
+# package/ (`bundle --manifest`, so each imports only what its manifest grants). THEATER_REPL names
+# the bundler (default theater-repl on PATH; the flake and CI pin the release in WISP). The bytes
+# depend only on the bundler and the sources: two builds give the same packages.
+set -eu
+H=$(cd "$(dirname "$0")/.." && pwd); TR=${THEATER_REPL:-theater-repl}
+OUT=$(mkdir -p "$1" && cd "$1" && pwd)
+cd "$H"
+for p in front login; do
+  "$TR" bundle --manifest "$H/package/$p.toml" "$OUT/$p" . "$p.wisp" >/dev/null
+  rm -f "$OUT/$p.wisp"
+  echo "$OUT/$p.wasm"
+done

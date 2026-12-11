@@ -1,11 +1,13 @@
 # login.wisp as root would start it beside the front (a sketch for host's reviewed manifest). It
 # holds the session-signing key and the TOTP check (both in the key handler: the secrets never enter
-# the actor) and reads its scrypt hash and last TOTP step from login/. Loopback only: the front is
+# the actor) and reads its scrypt hash and last TOTP step from its dir. Loopback only: the front is
 # the only way in. The front's session-key arg is front-session's public key.
 name = "login"
 version = "0.1.0"
 package = "/var/lib/host/packages/login.wasm"
-initial_state = "start login.wisp\narg listen 127.0.0.1:8090\narg host colinrozzi.com\narg key front-session\narg totp front-totp\narg days 7"
+initial_state = "start login.wisp\narg listen 127.0.0.1:8090\narg host colinrozzi.com\narg key front-session\narg totp front-totp\narg days 7\narg dir var/lib/host/login"
+[[handler]]
+type = "self"
 [[handler]]
 type = "tcp"
 allowed_listen = ["127.0.0.1:8090"]
@@ -20,4 +22,12 @@ type = "keys"
 keys = ["front-session", "front-totp"]
 [[handler]]
 type = "filesystem"
-path = "/var/lib/host/login"
+path = "/"
+[permission_policy.file_system]
+type = "restrict"
+[permission_policy.file_system.config]
+read = true
+write = true
+execute = false
+allowed_paths = ["/var/lib/host/login"]
+write_paths = ["/var/lib/host/login"]

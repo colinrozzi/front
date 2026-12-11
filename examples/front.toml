@@ -7,6 +7,8 @@ version = "0.1.0"
 package = "/var/lib/host/packages/front.wasm"
 initial_state = "start front.wisp\narg mode front\narg listen 0.0.0.0:443\narg session-key <front-session's public key, hex>\narg not-before 0\narg routes 4\narg route-1 colinrozzi.com / 8080 public\narg route-2 colinrozzi.com /login 8090 public\narg route-3 colinrozzi.com /logout 8090 public\narg route-4 colinrozzi.com /personal 8081 private"
 [[handler]]
+type = "self"
+[[handler]]
 type = "tcp"
 allowed_listen = ["0.0.0.0:443"]
 allowed_connect = ["127.0.0.1:8080", "127.0.0.1:8090", "127.0.0.1:8081"]

@@ -61,14 +61,14 @@ colin's login, its own package, so the public front holds no keys (lux). It list
 
 - **GET /login:** the form.
 - **POST /login:**
-  - the password is checked with `scrypt-check` against `login/hash`;
-  - the code with `totp-check` (the key handler: the TOTP secret never enters the actor), and it must be a step later than `login/totp-last`, which is then stored durably, so a code works once;
+  - the password is checked with `scrypt-check` against `<dir>/hash`;
+  - the code with `totp-check` (the key handler: the TOTP secret never enters the actor), and it must be a step later than `<dir>/totp-last`, which is then stored durably, so a code works once;
   - on success: 303 to `/` with `__Host-front=v1.<issued>.<expiry>.<nonce>.<sig>`, signed by the key handler over `front-session v1\n<host>\n<issued>\n<expiry>\n<nonce>`.
 - **Cookie flags:** `__Host-`, Secure, HttpOnly, SameSite=Strict, `days` long (1-30).
 - **Rate limit:** at most 5 failures a minute per source (the front's `X-Forwarded-For`), counted before any check; then 429.
 - **/logout:** clears the cookie.
 
-**Args, all required:** `listen`, `host`, `key`, `totp`, `days`.
+**Args, all required:** `listen`, `host`, `key`, `totp`, `days`, `dir` (its state directory under the filesystem root, no leading `/`: `var/lib/host/login` under a host's root actor, whose children are rooted at `/`).
 
 **Revoking every session:** raise the front's `not-before`, or make a new key.
 
@@ -90,9 +90,16 @@ colin's login, its own package, so the public front holds no keys (lux). It list
 THEATER_REPL=<theater-repl with bundle, v0.1.58+> tests/test-front
 ```
 
-CI runs it with theater-repl v0.1.67 (for `totp-check`), checked by size and sha256, and with `CONNECT_DEADLINE=1`, so the stalled-connect check runs.
+CI runs it in the flake's dev shell (theater-repl v0.1.88, by sha256) with `CONNECT_DEADLINE=1`, so the stalled-connect check runs: once bundling the sources in the test, and once on the built packages (`FRONT_PACKAGES=<dir>`), as a host runs them. A released package has no messages, so it can't send a start report; with `FRONT_PACKAGES` the test waits for its port instead, and a refused start shows only as never listening.
+
+## Release (experiment 0348)
+
+`front.wasm` and `login.wasm` are built by nix from a tag, reproducibly: `nix build github:colinrozzi/front/vX.Y.Z` gives the same bytes as the release's assets, and CI builds twice and compares (`--rebuild`).
+
+- `bin/build OUT`: bundles each with `theater-repl bundle --manifest package/<name>.toml`, so a package imports only the interfaces its manifest template grants (front: self, tcp, timer; login: self, tcp, timer, random, keys, filesystem). The bundler is the theater-repl release `WISP` names, pinned by sha256 in `flake.nix`.
+- `package/front.toml`, `package/login.toml`: the templates, with `@NAMES@` a host fills in. A host's manifest keeps the same handler types (a missing one fails the spawn) and states every grant. `self` is required: the start file's outcome names the actor.
+- A pushed tag `vX.Y.Z` (colinrozzi's) runs `.github/workflows/release.yml`: it builds with a read-only token, and a separate job publishes the two wasms, their `.sha256` files and the two templates. A release is never replaced.
 
 ## Next
 
-- Plain `theater spawn` once bundle `--manifest` lands.
 - The host PR that runs it on server2 (after 0310). The port opening is colin's approval.
