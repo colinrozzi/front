@@ -10,6 +10,8 @@ template in `package/` with theater-repl v0.1.88, built reproducibly by nix (`fl
 - `arg max-clients` (required, 1-4096): a cap on connections from all sources at once, 503 past it,
   on the front and the redirect, since each holds a second fd and theater's max_connections doesn't
   limit accepts (lux).
+- No `idle_timeout_secs` in the template or examples: theater applies it to every tcp actor, so a
+  child's must equal its spawner's, and a host's root sets none (the spawn is refused otherwise).
 - The examples state every capability, the unused ones empty; the templates list only the handlers
   the packages import, and say so.
 - login.wisp makes its signing key if it's missing and writes the public half to `<dir>/session.pub`.
