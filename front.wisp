@@ -5,7 +5,10 @@
 ;             connection is TLS before the front sees a byte; proxies to 127.0.0.1:<port>
 ;   redirect  listens on arg listen in plain HTTP and answers 308 to https://<host><path> for the
 ;             routes' hosts, nothing else (one actor can't serve TLS and plain: server_tls is the
-;             whole tcp block's)
+;             whole tcp block's), except, with arg acme a port (else -), a GET of
+;             /.well-known/acme-challenge/<token> for a routes' host, which it proxies to
+;             127.0.0.1:<acme>, the ACME client's HTTP-01 listener, so certificates renew while the
+;             front holds :80 (experiment 0348)
 ; Every arg is required (a start file can't test for a missing one): mode, listen, routes (the
 ; count, 1 to 24), and route-1 .. route-<routes>, each "HOST PREFIX PORT ACCESS [HEADER,...]". The longest
 ; matching prefix of the request's host wins. ACCESS is public, or private: then the request
@@ -76,6 +79,9 @@
 ; CFG: 0 the routes, each (vector host prefix port pass-headers); 1 the config errors
 (define CFG (vector (list) (list)))
 (define HOSTS (hash-map))
+; redirect mode: the ACME client's loopback port, as text, or "" for none
+(define ACME (vector ""))
+(define ACME-PREFIX "/.well-known/acme-challenge/")
 (define config-error (lambda (e) (begin (vector-set! CFG 1 (list-push (vector-ref CFG 1) e)) 0)))
 (define add-route (lambda (k text)
   (let (w (split-from text b-space 0 (list)))
@@ -272,6 +278,16 @@
 (define good-path (lambda (target)
   (and (has-prefix target "/") (and (clean? target) (no-sub (path-of target) BAD-PARTS)))))
 
+; an HTTP-01 challenge's path: the prefix, then a token of base64url characters, no query
+(define b64url-from (lambda (s i)
+  (if (= i (string-len s)) 1
+    (let (c (s32 (string-ref s i)))
+      (if (or (and (< 47 c) (< c 58)) (or (and (< 64 c) (< c 91)) (or (and (< 96 c) (< c 123)) (or (= c 45) (= c 95)))))
+        (b64url-from s (+ i 1)) 0)))))
+(define acme-path? (lambda (target)
+  (and (has-prefix target ACME-PREFIX)
+    (and (< (string-len ACME-PREFIX) (string-len target)) (b64url-from target (string-len ACME-PREFIX))))))
+
 ; a whole head in s (up to but not including the blank line): answer or start forwarding
 (define handle-head (lambda (cid s head rest)
   (let (lines (split-from head (string-ref "\n" 0) 0 (list)))
@@ -290,10 +306,12 @@
                       (if (= (match (map-get HOSTS host) ((some x) 1) ((none) 0)) 0)
                         (fail cid "421 Misdirected Request" "not a host served here\n")
                         (if (not (good-path target)) (fail cid "400 Bad Request" "bad path\n")
+                          (if (and (not (string=? (vector-ref ACME 0) "")) (and (string=? (list-get rl 0) "GET") (acme-path? target)))
+                            (forward-route cid s hs host target "GET" rest (vector host ACME-PREFIX (vector-ref ACME 0) (list) "public"))
                           (begin
                             (tcp-send cid (respond "308 Permanent Redirect" ""
                               (cat (list "Location: https://" host target "\r\n"))))
-                            (drop cid) "redirected")))
+                            (drop cid) "redirected"))))
                       (forward cid s hs host target (list-get rl 0) rest)))))))))))))))
 
 (define forward (lambda (cid s hs host target method rest)
@@ -301,7 +319,11 @@
     (if (not (good-path target)) (fail cid "400 Bad Request" "bad path\n")
       (let (found (route-for host (let (q (string-index target (string-ref "?" 0) 0)) (if (< q 0) target (substring target 0 q)))))
         (if (null? found) (fail cid "404 Not Found" "not found\n")
-          (let (route (car found))
+          (forward-route cid s hs host target method rest (car found))))))))
+
+; a routed request: the login check, then the body's checks, then connect to the service and send
+; the head
+(define forward-route (lambda (cid s hs host target method rest route)
           (let (why (gate route hs host method))
           (if (not (string=? why "")) (refuse cid why)
           (if (not (string=? (header-get hs "transfer-encoding") "")) (fail cid "411 Length Required" "chunked request bodies are not taken; send Content-Length\n")
@@ -331,7 +353,7 @@
                                   (vector-set! s 2 (+ (now) (if (< 0 left) BODY-MS FIRST-BYTE-MS)))
                                   (vector-set! s 3 u)
                                   (vector-set! s 4 left)))
-                              "forwarded")))))))))))))))))))
+                              "forwarded"))))))))))))))
 
 (define client-data (lambda (cid s data)
   (let (phase (vector-ref s 0))
@@ -413,6 +435,14 @@
   (if (or (< n 1) (< 24 n)) (error "routes is the number of routes, 1 to 24")
     (begin
       (read-routes 1 n)
+      ; redirect mode's ACME port (required there): a port, or - for none
+      (if (string=? MODE "redirect")
+        (let (a (start-arg "acme"))
+          (if (string=? a "-") 0
+            (let (port (str->num a))
+              (if (or (< port 1) (< 65535 port)) (config-error "acme: the ACME client's port, or -")
+                (vector-set! ACME 0 (num->str port))))))
+        0)
       (if (any-private (vector-ref CFG 0))
         (begin
           (vector-set! SESS 0 (start-arg "session-key"))

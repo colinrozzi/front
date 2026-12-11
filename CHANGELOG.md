@@ -7,5 +7,8 @@ template in `package/` with theater-repl v0.1.88, built reproducibly by nix (`fl
 
 - login.wisp takes `arg dir`, its state directory, so a host's root actor can root it at `/` and
   limit it to `var/lib/host/login` (it read `login/` under its root before).
+- Redirect mode takes `arg acme PORT|-`: a GET of `/.well-known/acme-challenge/<token>` for a
+  served host is proxied to the ACME client on `127.0.0.1:PORT`, so HTTP-01 renewals work while
+  the front holds :80; nothing else is.
 - The manifests carry a `self` handler, which a start file's outcome needs.
 - tests/test-front runs against the built packages too (`FRONT_PACKAGES`).

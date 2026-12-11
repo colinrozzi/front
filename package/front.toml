@@ -5,7 +5,8 @@
 #   front     @LISTEN@ the public TLS address (0.0.0.0:443); @CONNECT@ each route's 127.0.0.1:PORT;
 #             server_tls with @CERT@ and @TLSKEY@ (under a host's root actor, root's own: theater
 #             requires a child's to be its spawner's exactly); the args as README says
-#   redirect  @LISTEN@ the plain address (0.0.0.0:80); allowed_connect = []; no server_tls block
+#   redirect  @LISTEN@ the plain address (0.0.0.0:80); arg acme the ACME client's HTTP-01 port or -;
+#             allowed_connect that port's 127.0.0.1:PORT, or []; no server_tls block
 #   @PACKAGE@ where the host put front.wasm
 name = "front"
 version = "0.1.0"

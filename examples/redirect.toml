@@ -2,7 +2,7 @@
 name = "front-redirect"
 version = "0.1.0"
 package = "/var/lib/host/packages/front.wasm"
-initial_state = "start front.wisp\narg mode redirect\narg listen 0.0.0.0:80\narg routes 1\narg route-1 colinrozzi.com / 8080 public"
+initial_state = "start front.wisp\narg mode redirect\narg listen 0.0.0.0:80\narg acme -\narg routes 1\narg route-1 colinrozzi.com / 8080 public"
 [[handler]]
 type = "self"
 [[handler]]

@@ -7,13 +7,14 @@ The front of a host (colinrozzi/host): one Theater actor that owns :443 and :80,
 `front.wisp` is the whole package. Root starts it twice from the same wasm:
 
 - **front** (`arg mode front`): listens with the tcp block's `server_tls`, so every connection is TLS before the front reads a byte. It routes by host and path to `127.0.0.1:<port>`.
-- **redirect** (`arg mode redirect`): plain HTTP. It answers 308 to `https://<host><path>` for the routes' hosts and nothing else. (One actor can't serve TLS and plain HTTP: `server_tls` covers the whole tcp block.)
+- **redirect** (`arg mode redirect`): plain HTTP. It answers 308 to `https://<host><path>` for the routes' hosts and nothing else, with one exception: with `arg acme PORT`, a `GET /.well-known/acme-challenge/<token>` for a routes' host (the token base64url, no query) is proxied to `127.0.0.1:PORT`, the ACME client's HTTP-01 listener, so certificates can renew while the front holds :80. `arg acme -` proxies nothing. (One actor can't serve TLS and plain HTTP: `server_tls` covers the whole tcp block.)
 
 **Args, all required** (a start file can't test for a missing one):
 - `mode`;
 - `listen`;
 - `routes` (a count, 1-24);
 - `route-1` .. `route-<routes>`, each `HOST PREFIX PORT ACCESS [HEADER,HEADER...]`.
+- in redirect mode, `acme` (a port, or `-`).
 
 The longest matching prefix of the request's host wins, matching only at a `/`. `ACCESS` is `public` or `private`. Once any route is private, two more args are required: `session-key` (the public half of login.wisp's signing key, hex) and `not-before` (seconds; sessions issued earlier are refused, `0` for none).
 

@@ -8,6 +8,8 @@
 #   - SSE streams: the first event arrives before the service has finished
 #   - limits: a silent client gets 408 in about HEAD-MS; a big head 431; a silent service 504
 #   - the redirect mode: 308 to https for a served host, 421 otherwise, plain HTTP
+#   - the redirect mode's ACME challenges: GET /.well-known/acme-challenge/<token> to the acme port,
+#     nothing else (another method, a token with a dot, slash or query, another prefix)
 #   - the login (login.wisp beside the front): a private route without a session (303 to /login, a
 #     POST 401); logging in through the front (a wrong password 401; the right password and code
 #     303 with a cookie; the same code again 401); with the session, the service gets
@@ -93,7 +95,7 @@ printf 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' > "$T/keys/front-totp"; mv "$T/keys/fr
 # manifest NAME MODE LISTEN TLS(0/1) NOT-BEFORE ROUTES...: the package with explicit grants and nothing else
 manifest() {
   local name=$1 mode=$2 listen=$3 tls=$4 nb=$5; shift 5
-  local args="start front.wisp\\n${REPORT}arg mode $mode\\narg listen $listen\\narg session-key $SKEY\\narg not-before $nb\\narg routes $#" i=1
+  local args="start front.wisp\\n${REPORT}arg mode $mode\\narg listen $listen\\narg session-key $SKEY\\narg not-before $nb\\narg acme $A\narg routes $#" i=1
   for r in "$@"; do args="$args\\narg route-$i $r"; i=$((i + 1)); done
   {
     printf 'name = "%s"\nversion = "0.1.0"\npackage = "%s"\ninitial_state = "%s"\n' "$name" "$T/front.wasm" "$args"
@@ -286,6 +288,16 @@ r = plain(b"GET /x?y=1 HTTP/1.1\r\nHost: front.test\r\n\r\n")
 check("redirect: 308 to https, same host and path", status(r).startswith("HTTP/1.1 308") and b"Location: https://front.test/x?y=1\r\n" in r, r[:200])
 check("redirect: an unknown host gets 421, no Location", status(plain(b"GET / HTTP/1.1\r\nHost: evil.test\r\n\r\n")).startswith("HTTP/1.1 421"))
 check("redirect: nothing is proxied", b"path" not in plain(b"GET /hello HTTP/1.1\r\nHost: front.test\r\n\r\n"))
+# HTTP-01: a GET of /.well-known/acme-challenge/<token> for a served host goes to the acme port
+# (the echo stub here), nothing else does
+r = plain(b"GET /.well-known/acme-challenge/tok_EN-123 HTTP/1.1\r\nHost: front.test\r\n\r\n")
+check("redirect: an ACME challenge is proxied to the acme port", echo(r).get("path") == "/.well-known/acme-challenge/tok_EN-123", r[:200])
+r = plain(b"POST /.well-known/acme-challenge/tok HTTP/1.1\r\nHost: front.test\r\nContent-Length: 0\r\n\r\n")
+check("redirect: a POST to a challenge path is redirected, not proxied", status(r).startswith("HTTP/1.1 308") and b"path" not in r, r[:200])
+for path in (b"/.well-known/acme-challenge/", b"/.well-known/acme-challenge/a.b", b"/.well-known/acme-challenge/a/b", b"/.well-known/acme-challenge/a?b=1", b"/.well-known/acme-challenge-x/a"):
+    r = plain(b"GET " + path + b" HTTP/1.1\r\nHost: front.test\r\n\r\n")
+    check(f"redirect: {path.decode()} is not proxied", b"path" not in r and status(r).startswith("HTTP/1.1 308"), r[:200])
+check("redirect: a challenge for an unknown host gets 421", status(plain(b"GET /.well-known/acme-challenge/tok HTTP/1.1\r\nHost: evil.test\r\n\r\n")).startswith("HTTP/1.1 421"))
 
 # ── the login ──
 import hmac, hashlib, struct, re
