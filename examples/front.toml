@@ -15,7 +15,6 @@ type = "tcp"
 allowed_listen = ["0.0.0.0:443"]
 allowed_connect = ["127.0.0.1:8080", "127.0.0.1:8090", "127.0.0.1:8081"]
 max_connections = 256
-idle_timeout_secs = 120
 connect_timeout_secs = 1
 [handler.server_tls]
 enabled = true

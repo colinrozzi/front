@@ -26,10 +26,10 @@ type = "self"
 type = "tcp"
 allowed_listen = ["@LISTEN@"]
 allowed_connect = ["@CONNECT@"]
-# the handler's own cap and deadlines, under the front's (README, "Limits"); connect_timeout_secs 1
-# keeps a stuck service from stalling every client
+# connect_timeout_secs 1 keeps a stuck service from stalling every client. No idle_timeout_secs:
+# theater applies it to every tcp actor, so a child's must equal its spawner's (a host's root sets
+# none; 0348's VM test), and the front keeps its own deadlines (README, "Limits")
 max_connections = 256
-idle_timeout_secs = 120
 connect_timeout_secs = 1
 server_tls = { enabled = true, cert = "@CERT@", key = "@TLSKEY@", auto_handshake = true }
 
