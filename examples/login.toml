@@ -2,6 +2,8 @@
 # holds the session-signing key and the TOTP check (both in the key handler: the secrets never enter
 # the actor) and reads its scrypt hash and last TOTP step from its dir. Loopback only: the front is
 # the only way in. The front's session-key arg is front-session's public key.
+# Every capability is stated, the ones it needs nothing from empty: a block left out keeps the
+# spawner's grant (a host's root holds more), so a copy of this must keep them.
 name = "login"
 version = "0.1.0"
 package = "/var/lib/host/packages/login.wasm"
@@ -23,6 +25,15 @@ keys = ["front-session", "front-totp"]
 [[handler]]
 type = "filesystem"
 path = "/"
+[[handler]]
+type = "process"
+allowed_programs = []
+max_processes = 0
+[[handler]]
+type = "message-server"
+senders = []
+[[handler]]
+type = "lifecycle"
 [permission_policy.file_system]
 type = "restrict"
 [permission_policy.file_system.config]
@@ -31,3 +42,5 @@ write = true
 execute = false
 allowed_paths = ["/var/lib/host/login"]
 write_paths = ["/var/lib/host/login"]
+[permission_policy.runtime]
+type = "disallow"

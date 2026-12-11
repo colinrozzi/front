@@ -2,10 +2,12 @@
 # the tests). Every capability is explicit; the tcp block is all it has. The certificate is the one
 # NixOS security.acme keeps (one certificate for every host, extraDomainNames); root must hold the
 # same files, since a child may only name its spawner's.
+# Every capability is stated, the ones it needs nothing from empty: a block left out keeps the
+# spawner's grant (a host's root holds front-session, the login's), so a copy of this must keep them.
 name = "front"
 version = "0.1.0"
 package = "/var/lib/host/packages/front.wasm"
-initial_state = "start front.wisp\narg mode front\narg listen 0.0.0.0:443\narg session-key <front-session's public key, hex>\narg not-before 0\narg routes 4\narg route-1 colinrozzi.com / 8080 public\narg route-2 colinrozzi.com /login 8090 public\narg route-3 colinrozzi.com /logout 8090 public\narg route-4 colinrozzi.com /personal 8081 private"
+initial_state = "start front.wisp\narg mode front\narg listen 0.0.0.0:443\narg max-clients 256\narg session-key <front-session's public key, hex>\narg not-before 0\narg routes 4\narg route-1 colinrozzi.com / 8080 public\narg route-2 colinrozzi.com /login 8090 public\narg route-3 colinrozzi.com /logout 8090 public\narg route-4 colinrozzi.com /personal 8081 private"
 [[handler]]
 type = "self"
 [[handler]]
@@ -22,3 +24,28 @@ key = "/var/lib/acme/colinrozzi.com/key.pem"
 auto_handshake = true
 [[handler]]
 type = "timer"
+[[handler]]
+type = "filesystem"
+path = "/"
+[[handler]]
+type = "process"
+allowed_programs = []
+max_processes = 0
+[[handler]]
+type = "keys"
+keys = []
+[[handler]]
+type = "message-server"
+senders = []
+[[handler]]
+type = "lifecycle"
+[permission_policy.file_system]
+type = "restrict"
+[permission_policy.file_system.config]
+read = false
+write = false
+execute = false
+allowed_paths = []
+write_paths = []
+[permission_policy.runtime]
+type = "disallow"

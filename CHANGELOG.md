@@ -7,6 +7,11 @@ template in `package/` with theater-repl v0.1.88, built reproducibly by nix (`fl
 
 - login.wisp takes `arg dir`, its state directory, so a host's root actor can root it at `/` and
   limit it to `var/lib/host/login` (it read `login/` under its root before).
+- `arg max-clients` (required, 1-4096): a cap on connections from all sources at once, 503 past it,
+  on the front and the redirect, since each holds a second fd and theater's max_connections doesn't
+  limit accepts (lux).
+- The examples state every capability, the unused ones empty; the templates list only the handlers
+  the packages import, and say so.
 - login.wisp makes its signing key if it's missing and writes the public half to `<dir>/session.pub`.
 - Redirect mode takes `arg acme PORT|-`: a GET of `/.well-known/acme-challenge/<token>` for a
   served host is proxied to the ACME client on `127.0.0.1:PORT`, so HTTP-01 renewals work while

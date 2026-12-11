@@ -12,6 +12,7 @@ The front of a host (colinrozzi/host): one Theater actor that owns :443 and :80,
 **Args, all required** (a start file can't test for a missing one):
 - `mode`;
 - `listen`;
+- `max-clients`: connections at once from all sources, 1 to 4096 (past it, 503 and closed);
 - `routes` (a count, 1-24);
 - `route-1` .. `route-<routes>`, each `HOST PREFIX PORT ACCESS [HEADER,HEADER...]`.
 - in redirect mode, `acme` (a port, or `-`).
@@ -41,6 +42,7 @@ The front sets `X-Forwarded-Proto: https`, `X-Forwarded-For` (the peer) and `X-F
 | The service's first byte | 30 s | 504 |
 | Between response chunks | 120 s | closed |
 | Connections from one source (IPv6: one /64) | 16 at once | 503 |
+| Connections from all sources | `max-clients` at once | 503 |
 | Connecting to a service | `connect_timeout_secs` = 1 in the manifest | 502 |
 
 **The 1 s connect deadline matters:** the front's one handler waits on the connect, so a stuck service delays every client by that much. It needs theater #276 in the theater-repl the package runs on (v0.1.66+).

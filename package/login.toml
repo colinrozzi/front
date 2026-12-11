@@ -8,6 +8,9 @@
 #   @TOTP@     the TOTP secret's name (the key handler checks codes; the secret never enters the actor)
 #   @STATE@    the filesystem handler's root ("/" under a host's root actor)
 #   @DIR@      its state under @STATE@, no leading / (var/lib/host/login): hash, totp-last
+# Its handlers are only what the package may import (each listed type is one more interface in
+# login.wasm), so no process, messages or lifecycle here; a host's manifest must still state those as
+# empty, since a block left out keeps the spawner's grant (examples/login.toml).
 name = "login"
 version = "0.1.0"
 package = "@PACKAGE@"
@@ -46,3 +49,6 @@ write = true
 execute = false
 allowed_paths = ["/@DIR@"]
 write_paths = ["/@DIR@"]
+
+[permission_policy.runtime]
+type = "disallow"

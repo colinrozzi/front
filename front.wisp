@@ -9,8 +9,8 @@
 ;             /.well-known/acme-challenge/<token> for a routes' host, which it proxies to
 ;             127.0.0.1:<acme>, the ACME client's HTTP-01 listener, so certificates renew while the
 ;             front holds :80 (experiment 0348)
-; Every arg is required (a start file can't test for a missing one): mode, listen, routes (the
-; count, 1 to 24), and route-1 .. route-<routes>, each "HOST PREFIX PORT ACCESS [HEADER,...]". The longest
+; Every arg is required (a start file can't test for a missing one): mode, listen, max-clients
+; (connections at once from all sources, 1 to 4096; past it 503), routes (the count, 1 to 24), and route-1 .. route-<routes>, each "HOST PREFIX PORT ACCESS [HEADER,...]". The longest
 ; matching prefix of the request's host wins. ACCESS is public, or private: then the request
 ; needs a valid __Host-front cookie (made by login.wisp, verified here with arg session-key, the
 ; signing key's public half, and not before arg not-before, seconds; both required once any route
@@ -28,6 +28,9 @@
 (define MAX-HEADERS 100)
 (define MAX-BODY 1048576)
 (define MAX-PER-SOURCE 16)    ; connections from one address (IPv6: one /64) at once
+; connections from all sources at once (arg max-clients, 1 to 4096): each holds a second fd to its
+; service, and theater's max_connections doesn't limit accepts, so the front counts them itself (lux)
+(define CLIENTS (vector 0 0))  ; 0 open now, 1 the cap
 ; deadlines, in ms on (now)'s u64 clock
 (define HEAD-MS 10000u64)        ; request line and headers, from the connection
 (define BODY-MS 30000u64)        ; the request body
@@ -156,6 +159,7 @@
     (if (known? cid)
       (let (s (st cid))
         (begin
+          (vector-set! CLIENTS 0 (- (vector-ref CLIENTS 0) 1))
           (src-release (vector-ref s 5))
           (let (u (vector-ref s 3))
             (if (string=? u "") 0 (begin (map-delete! UP u) (tcp-close u))))))
@@ -377,21 +381,24 @@
                 "body")))))
         "ignored: one request per connection")))))
 
-; a source past MAX-PER-SOURCE gets 503 and is closed, so one client can't hold every connection
+; a source past MAX-PER-SOURCE, or any past max-clients in all, gets 503 and is closed, so neither one
+; client nor many can hold every connection
 (define on-connection (lambda (cid)
   (let (k (source-of (match (tcp-peer cid) ((ok p) p) ((err e) ""))))
     (begin
       (tcp-activate cid)
-      (if (< (src-count k) MAX-PER-SOURCE)
+      (if (and (< (src-count k) MAX-PER-SOURCE) (< (vector-ref CLIENTS 0) (vector-ref CLIENTS 1)))
         (begin
           (map-set! SRC k (+ (src-count k) 1))
+          (vector-set! CLIENTS 0 (+ (vector-ref CLIENTS 0) 1))
           (tcp-set-active cid "active")
           (map-set! CL cid (vector 0 "" (+ (now) HEAD-MS) "" 0 k))
           "connected")
         (begin
-          (tcp-send cid (respond "503 Service Unavailable" "too many connections from one address\n" ""))
+          (tcp-send cid (respond "503 Service Unavailable"
+            (if (< (src-count k) MAX-PER-SOURCE) "too many connections\n" "too many connections from one address\n") ""))
           (tcp-close cid)
-          "refused: too many from one source"))))))
+          (if (< (src-count k) MAX-PER-SOURCE) "refused: too many in all" "refused: too many from one source")))))))
 
 (define on-data (lambda (e)
   (let (cid (car e))
@@ -435,6 +442,9 @@
   (if (or (< n 1) (< 24 n)) (error "routes is the number of routes, 1 to 24")
     (begin
       (read-routes 1 n)
+      (let (m (str->num (start-arg "max-clients")))
+        (if (or (< m 1) (< 4096 m)) (config-error "max-clients: connections at once from all sources, 1 to 4096")
+          (vector-set! CLIENTS 1 m)))
       ; redirect mode's ACME port (required there): a port, or - for none
       (if (string=? MODE "redirect")
         (let (a (start-arg "acme"))

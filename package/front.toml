@@ -8,10 +8,15 @@
 #   redirect  @LISTEN@ the plain address (0.0.0.0:80); arg acme the ACME client's HTTP-01 port or -;
 #             allowed_connect that port's 127.0.0.1:PORT, or []; no server_tls block
 #   @PACKAGE@ where the host put front.wasm
+# Its handlers are only what the package may import: a handler type listed here is one more
+# interface in front.wasm (bundle --manifest), so the template lists no filesystem, process, keys,
+# messages or lifecycle, and the package can't call them whatever its spawner holds (keys aren't
+# inherited anyway). A host's manifest must still state each as empty, since a block left out keeps
+# the spawner's grant (examples/front.toml, examples/redirect.toml; host's hosts/server2/manifests).
 name = "front"
 version = "0.1.0"
 package = "@PACKAGE@"
-initial_state = "start front.wisp\narg mode front\narg listen @LISTEN@\narg session-key @SESSION_KEY@\narg not-before @NOT_BEFORE@\narg routes 1\narg route-1 @HOST@ / @PORT@ public"
+initial_state = "start front.wisp\narg mode front\narg listen @LISTEN@\narg max-clients 256\narg session-key @SESSION_KEY@\narg not-before @NOT_BEFORE@\narg routes 1\narg route-1 @HOST@ / @PORT@ public"
 
 [[handler]]
 # the start file's outcome names the actor (wisp's actor-main): without it the start traps
@@ -31,3 +36,16 @@ server_tls = { enabled = true, cert = "@CERT@", key = "@TLSKEY@", auto_handshake
 [[handler]]
 # the deadline sweep, and the start file runs on it
 type = "timer"
+
+# no paths and no runtime: policies, which import nothing
+[permission_policy.file_system]
+type = "restrict"
+[permission_policy.file_system.config]
+read = false
+write = false
+execute = false
+allowed_paths = []
+write_paths = []
+
+[permission_policy.runtime]
+type = "disallow"

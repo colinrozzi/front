@@ -20,7 +20,7 @@
 #   - a service with a full accept queue: 502 within connect_timeout_secs, and others are answered
 #     meanwhile (with CONNECT_DEADLINE=1, as CI sets: needs theater #276 in the theater-repl,
 #     v0.1.66+; without it the connect hangs and stalls the front, which is the point)
-#   - a 17th connection from one source gets 503
+#   - a 17th connection from one source gets 503, and past max-clients one from any source
 #   THEATER_REPL=<a theater-repl with bundle> (v0.1.58+)  OPENSSL=<openssl> (default: via nix shell)
 #   FRONT_PACKAGES=<dir with bin/build's front.wasm and login.wasm> (default: bundled here)
 set -u
@@ -29,7 +29,7 @@ H=$(cd "$(dirname "$0")/.." && pwd); TR=${THEATER_REPL:-theater-repl}
 OPENSSL=${OPENSSL:-}
 [ -n "$OPENSSL" ] || if command -v openssl >/dev/null; then OPENSSL=openssl; else OPENSSL="nix shell nixpkgs#openssl -c openssl"; fi
 free() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
-T=$(mktemp -d); P=$(free); F=$(free); R=$(free); A=$(free); B=$(free); FULL=$(free); LG=$(free); NB=$(free)
+T=$(mktemp -d); P=$(free); F=$(free); R=$(free); A=$(free); B=$(free); FULL=$(free); LG=$(free); NB=$(free); CAP=$(free)
 trap '"$TR" -p "$P" down >/dev/null 2>&1; kill $(jobs -p) 2>/dev/null; rm -rf "${T:?}"' EXIT
 mkdir -p "$T/root/login" "$T/pkg" "$T/keys"; chmod 700 "$T/keys"
 cp "$H/front.wisp" "$H/login.wisp" "$T/pkg/"
@@ -95,7 +95,7 @@ printf 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' > "$T/keys/front-totp"; mv "$T/keys/fr
 # manifest NAME MODE LISTEN TLS(0/1) NOT-BEFORE ROUTES...: the package with explicit grants and nothing else
 manifest() {
   local name=$1 mode=$2 listen=$3 tls=$4 nb=$5; shift 5
-  local args="start front.wisp\\n${REPORT}arg mode $mode\\narg listen $listen\\narg session-key $SKEY\\narg not-before $nb\\narg acme $A\\narg routes $#" i=1
+  local args="start front.wisp\\n${REPORT}arg mode $mode\\narg listen $listen\\narg session-key $SKEY\\narg not-before $nb\\narg acme $A\\narg max-clients ${MAXC:-64}\\narg routes $#" i=1
   for r in "$@"; do args="$args\\narg route-$i $r"; i=$((i + 1)); done
   {
     printf 'name = "%s"\nversion = "0.1.0"\npackage = "%s"\ninitial_state = "%s"\n' "$name" "$T/front.wasm" "$args"
@@ -164,12 +164,16 @@ case "$ST" in *"start ready"*) ;; *) echo "test-front: FAILED (the redirect did 
 # a front whose not-before is in the future: every session so far is refused
 manifest late front "127.0.0.1:$NB" 1 "$(( $(date +%s) + 3600 ))" "front.test /personal $A private"; ST=$(spawn late)
 case "$ST" in *"start ready"*) ;; *) echo "test-front: FAILED (the not-before front did not start: $ST)"; exit 1;; esac
+# a front that takes 4 connections in all, from any sources
+MAXC=4 manifest capped front "127.0.0.1:$CAP" 1 0 "front.test / $A public"; ST=$(spawn capped)
+case "$ST" in *"start ready"*) ;; *) echo "test-front: FAILED (the capped front did not start: $ST)"; exit 1;; esac
 manifest badport front "127.0.0.1:$(free)" 1 0 "front.test / 99999 public"; BAD=$(spawn badport)
 for i in $(seq 1 40); do ss -ltn | grep -q ":$F " && ss -ltn | grep -q ":$R " && break; sleep 0.25; done
 
-FRONT_PACKAGES=${FRONT_PACKAGES:-} CONNECT_DEADLINE=${CONNECT_DEADLINE:-0} python3 -I - "$F" "$R" "$T/cert.pem" "$NB" "$BAD" "$FULL" "$LG" <<'PY'
+FRONT_PACKAGES=${FRONT_PACKAGES:-} CONNECT_DEADLINE=${CONNECT_DEADLINE:-0} python3 -I - "$F" "$R" "$T/cert.pem" "$NB" "$BAD" "$FULL" "$LG" "$CAP" <<'PY'
 import json, socket, ssl, sys, threading, time
 front, redir, cert, late, bad, full, login = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), sys.argv[5], int(sys.argv[6]), int(sys.argv[7])
+capped = int(sys.argv[8])
 fails = []
 def check(name, cond, info=""):
     print(("ok   " if cond else "FAIL ") + name + ("" if cond else f"  ({info!r})"[:300]))
@@ -275,6 +279,19 @@ else:
   check("another client is answered meanwhile", echo(r).get("path") == "/hello" and other < 3, (other, r[:80]))
   for c in fill: c.close()
   stuck.close()
+
+# in all: past max-clients (4 here), a connection from a new source gets 503 too; released, it works
+def conn_from(src, port):
+    s = socket.create_connection(("127.0.0.1", port), timeout=15, source_address=(src, 0))
+    return ctx.wrap_socket(s, server_hostname="front.test")
+held = [conn_from(a, capped) for a in ("127.0.0.1", "127.0.0.1", "127.0.0.2", "127.0.0.2")]
+time.sleep(0.3)
+s = conn_from("127.0.0.3", capped); r = read_all(s); s.close()
+check("past max-clients, a new source gets 503", status(r).startswith("HTTP/1.1 503") and b"too many connections\n" in r, r[:120])
+held[0].close(); time.sleep(0.5)
+s = conn_from("127.0.0.3", capped); s.sendall(b"GET /in-all HTTP/1.1\r\nHost: front.test\r\n\r\n"); r = read_all(s); s.close()
+check("one released, the new source is served", echo(r).get("path") == "/in-all", r[:120])
+for c in held[1:]: c.close()
 
 # per source: 16 connections at once, the 17th gets 503; released, a new one works
 held = [conn() for _ in range(16)]
