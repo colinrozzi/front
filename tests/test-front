@@ -95,7 +95,7 @@ printf 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' > "$T/keys/front-totp"; mv "$T/keys/fr
 # manifest NAME MODE LISTEN TLS(0/1) NOT-BEFORE ROUTES...: the package with explicit grants and nothing else
 manifest() {
   local name=$1 mode=$2 listen=$3 tls=$4 nb=$5; shift 5
-  local args="start front.wisp\\n${REPORT}arg mode $mode\\narg listen $listen\\narg session-key $SKEY\\narg not-before $nb\\narg acme $A\narg routes $#" i=1
+  local args="start front.wisp\\n${REPORT}arg mode $mode\\narg listen $listen\\narg session-key $SKEY\\narg not-before $nb\\narg acme $A\\narg routes $#" i=1
   for r in "$@"; do args="$args\\narg route-$i $r"; i=$((i + 1)); done
   {
     printf 'name = "%s"\nversion = "0.1.0"\npackage = "%s"\ninitial_state = "%s"\n' "$name" "$T/front.wasm" "$args"
@@ -152,6 +152,9 @@ path = "$T/root"
 type = "self"
 M
 ST=$(spawn login); case "$ST" in *"start ready"*) ;; *) echo "test-front: FAILED (the login did not start: $ST)"; exit 1;; esac
+# it writes its signing key's public half (the key existed, so it is kept, not replaced)
+[ "$(cat "$T/root/login/session.pub" 2>/dev/null)" = "$SKEY" ] \
+  || { echo "test-front: FAILED (login/session.pub is not the session key's public half)"; exit 1; }
 ROUTES=("front.test / $A public" "front.test /b $B public" "front.test /pass $A public Cookie,Authorization" "other.test / $B public" "front.test /full $FULL public"
         "front.test /login $LG public" "front.test /logout $LG public" "front.test /personal $A private Cookie" "other.test /personal $A private")
 manifest front front "127.0.0.1:$F" 1 0 "${ROUTES[@]}"; ST=$(spawn front)

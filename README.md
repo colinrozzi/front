@@ -68,6 +68,7 @@ colin's login, its own package, so the public front holds no keys (lux). It list
 - **Cookie flags:** `__Host-`, Secure, HttpOnly, SameSite=Strict, `days` long (1-30).
 - **Rate limit:** at most 5 failures a minute per source (the front's `X-Forwarded-For`), counted before any check; then 429.
 - **/logout:** clears the cookie.
+- **At start:** makes the signing key if it doesn't exist (the key handler never replaces one) and writes its public half to `<dir>/session.pub`, the front's `session-key`, so a host reads it there rather than in the key directory.
 
 **Args, all required:** `listen`, `host`, `key`, `totp`, `days`, `dir` (its state directory under the filesystem root, no leading `/`: `var/lib/host/login` under a host's root actor, whose children are rooted at `/`).
 

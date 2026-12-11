@@ -248,5 +248,12 @@
       (expire (cdr cids) t)))))
 (define on-tick (lambda (name) (expire (map-keys CL) (now))))
 
+; the session key: made here if it doesn't exist yet (the key handler never replaces one), and its
+; public half kept in <dir>/session.pub, so a host can put it in the front's session-key without
+; anyone reading the key directory
+(match (match (key-public KEY) ((ok p) (ok p)) ((err e) (key-new KEY)))
+  ((ok p) (fs-write (string-append DIR "/session.pub") (string-append p "\n")))
+  ((err x) (error (string-append "no session key " KEY ": " x))))
+
 (if (or (< DAYS 1) (< 30 DAYS)) (error "days is the cookie's life, 1 to 30")
   (begin (set-interval "sweep" 1000) (tcp-listen (start-arg "listen"))))
