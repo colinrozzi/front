@@ -12,11 +12,11 @@
 #     nothing else (another method, a token with a dot, slash or query, another prefix)
 #   - the login (login.wisp beside the front): a private route without a session (303 to /login, a
 #     POST 401); logging in through the front (a wrong password 401; the right password and code
-#     303 with a cookie; the same code again 401); with the session, the service gets
+#     303 to after-login with a cookie; the same code again 401); with the session, the service gets
 #     X-Front-User: colin and never the session cookie; a forged cookie, another host's, one from
 #     before not-before, and a cross-site POST are refused; 5 failures from a source (IPv6 per /64,
 #     IPv4-mapped as IPv4), then 429; 30 from all sources, then 429 for everyone
-#   - a bad route refuses the start
+#   - a bad route refuses the start, and so does an after-login that isn't a path here
 #   - a service with a full accept queue: 502 within connect_timeout_secs, and others are answered
 #     meanwhile (with CONNECT_DEADLINE=1, as CI sets: needs theater #276 in the theater-repl,
 #     v0.1.66+; without it the connect hangs and stalls the front, which is the point)
@@ -128,14 +128,16 @@ spawn() {
   echo "no start report from $id"
 }
 # login.wisp: loopback only, its key and TOTP secret by name, its own directory
-cat > "$T/login.toml" <<M
-name = "login"
+# login_manifest NAME PORT AFTER-LOGIN
+login_manifest() {
+cat > "$T/$1.toml" <<M
+name = "$1"
 version = "0.1.0"
 package = "$T/login.wasm"
-initial_state = "start login.wisp\\n${REPORT}arg listen 127.0.0.1:$LG\\narg host front.test\\narg key front-session\\narg totp front-totp\\narg days 7\\narg dir login"
+initial_state = "start login.wisp\\n${REPORT}arg listen 127.0.0.1:$2\\narg host front.test\\narg key front-session\\narg totp front-totp\\narg days 7\\narg dir login\\narg after-login $3"
 [[handler]]
 type = "tcp"
-allowed_listen = ["127.0.0.1:$LG"]
+allowed_listen = ["127.0.0.1:$2"]
 allowed_connect = []
 max_connections = 32
 [[handler]]
@@ -151,6 +153,8 @@ path = "$T/root"
 [[handler]]
 type = "self"
 M
+}
+login_manifest login "$LG" /personal
 ST=$(spawn login); case "$ST" in *"start ready"*) ;; *) echo "test-front: FAILED (the login did not start: $ST)"; exit 1;; esac
 # it writes its signing key's public half (the key existed, so it is kept, not replaced)
 [ "$(cat "$T/root/login/session.pub" 2>/dev/null)" = "$SKEY" ] \
@@ -168,6 +172,13 @@ case "$ST" in *"start ready"*) ;; *) echo "test-front: FAILED (the not-before fr
 MAXC=4 manifest capped front "127.0.0.1:$CAP" 1 0 "front.test / $A public"; ST=$(spawn capped)
 case "$ST" in *"start ready"*) ;; *) echo "test-front: FAILED (the capped front did not start: $ST)"; exit 1;; esac
 manifest badport front "127.0.0.1:$(free)" 1 0 "front.test / 99999 public"; BAD=$(spawn badport)
+# a login whose after-login isn't a plain path on this host refuses to start
+BADAFTER=""
+for a in //evil.test https://evil.test "/x?next=//evil.test" /personal/../x; do
+  login_manifest badafter "$(free)" "$a"; BADAFTER="$BADAFTER$a => $(spawn badafter)
+"
+done
+export BADAFTER
 for i in $(seq 1 40); do ss -ltn | grep -q ":$F " && ss -ltn | grep -q ":$R " && break; sleep 0.25; done
 
 FRONT_PACKAGES=${FRONT_PACKAGES:-} CONNECT_DEADLINE=${CONNECT_DEADLINE:-0} python3 -I - "$F" "$R" "$T/cert.pem" "$NB" "$BAD" "$FULL" "$LG" "$CAP" <<'PY'
@@ -335,7 +346,7 @@ step = int(time.time()) // 30
 check("a wrong password gets 401", status(post("/login", f"password=wrong&code={totp(step)}")).startswith("HTTP/1.1 401"))
 r = post("/login", f"password=right+password&code={totp(step)}")
 m = re.search(rb"Set-Cookie: __Host-front=([^;]+); Path=/; Max-Age=604800; Secure; HttpOnly; SameSite=Strict", r)
-check("the right password and code: 303 with the session cookie", status(r).startswith("HTTP/1.1 303") and m is not None, r[:300])
+check("the right password and code: 303 to after-login with the session cookie", status(r).startswith("HTTP/1.1 303") and m is not None and b"Location: /personal\r\n" in r, r[:300])
 cookie = m.group(1).decode() if m else "none"
 check("the same code again is refused (a code works once)", status(post("/login", f"password=right+password&code={totp(step)}")).startswith("HTTP/1.1 401"))
 r = get("/personal/x", extra=f"Cookie: theme=dark; __Host-front={cookie}\r\nX-Front-User: mallory\r\n")
@@ -378,6 +389,11 @@ if os.environ.get("FRONT_PACKAGES"):
     check("a bad route refuses the start", bad.startswith("start failed"), bad)
 else:
     check("a bad route refuses the start, naming it", "route-1: bad port" in bad, bad)
+for l in os.environ.get("BADAFTER", "").strip().split("\n"):
+    if os.environ.get("FRONT_PACKAGES"):
+        check("an after-login that isn't a path here refuses the start: " + l.split(" => ")[0], "start failed" in l, l)
+    else:
+        check("an after-login that isn't a path here refuses the start, naming it: " + l.split(" => ")[0], "after-login must be a path on this host" in l, l)
 print("test-front: " + ("ok" if not fails else f"{len(fails)} FAILED"))
 sys.exit(1 if fails else 0)
 PY

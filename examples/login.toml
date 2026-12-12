@@ -7,7 +7,7 @@
 name = "login"
 version = "0.1.0"
 package = "/var/lib/host/packages/login.wasm"
-initial_state = "start login.wisp\narg listen 127.0.0.1:8090\narg host colinrozzi.com\narg key front-session\narg totp front-totp\narg days 7\narg dir var/lib/host/login"
+initial_state = "start login.wisp\narg listen 127.0.0.1:8090\narg host colinrozzi.com\narg key front-session\narg totp front-totp\narg days 7\narg dir var/lib/host/login\narg after-login /personal"
 [[handler]]
 type = "self"
 [[handler]]

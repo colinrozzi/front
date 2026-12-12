@@ -8,13 +8,14 @@
 #   @TOTP@     the TOTP secret's name (the key handler checks codes; the secret never enters the actor)
 #   @STATE@    the filesystem handler's root ("/" under a host's root actor)
 #   @DIR@      its state under @STATE@, no leading / (var/lib/host/login): hash, totp-last
+#   @AFTER_LOGIN@  where a login lands: a path on this host (/personal), never a URL
 # Its handlers are only what the package may import (each listed type is one more interface in
 # login.wasm), so no process, messages or lifecycle here; a host's manifest must still state those as
 # empty, since a block left out keeps the spawner's grant (examples/login.toml).
 name = "login"
 version = "0.1.0"
 package = "@PACKAGE@"
-initial_state = "start login.wisp\narg listen @LISTEN@\narg host @HOST@\narg key @KEY@\narg totp @TOTP@\narg days 7\narg dir @DIR@"
+initial_state = "start login.wisp\narg listen @LISTEN@\narg host @HOST@\narg key @KEY@\narg totp @TOTP@\narg days 7\narg dir @DIR@\narg after-login @AFTER_LOGIN@"
 
 [[handler]]
 # the start file's outcome names the actor (wisp's actor-main): without it the start traps

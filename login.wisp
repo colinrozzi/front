@@ -4,7 +4,7 @@
 ; password hash. It listens on loopback only; the front routes /login and /logout to it.
 ;   GET /login        the form
 ;   POST /login       password (scrypt-check against login/hash) and code (totp-check, a step later
-;                     than login/totp-last, which is then stored durably): 303 to / with
+;                     than login/totp-last, which is then stored durably): 303 to after-login with
 ;                     __Host-front=v1.<issued>.<expiry>.<nonce>.<sig>, sig = sign(key) over
 ;                     "front-session v1\n<host>\n<issued>\n<expiry>\n<nonce>"; the front verifies
 ;                     it with the key's public half
@@ -14,7 +14,8 @@
 ; nothing else reaches this port), as root keys sources: IPv4 per address, IPv4-mapped as IPv4,
 ; IPv6 per /64. At most 1024 sources are tracked; past that, new ones get 429 until entries expire.
 ; Args, all required: listen, host (the cookie's host), key (the signing key's name), totp (the
-; TOTP secret's name), days (the cookie's life, 1 to 30), dir (its state: <dir>/hash, <dir>/totp-last).
+; TOTP secret's name), days (the cookie's life, 1 to 30), dir (its state: <dir>/hash, <dir>/totp-last),
+; after-login (where a login lands: a path on this host, e.g. /personal; experiment 0349).
 (event-buffer 64)
 (tcp-set-write-timeout 10000)
 
@@ -77,6 +78,17 @@
 ; its state directory under the filesystem root, no leading / ("login" in the tests,
 ; "var/lib/host/login" under a host's root actor, whose children are rooted at "/")
 (define DIR (start-arg "dir"))
+; where a login lands. Only a plain path on this host, so it can never become an open redirect: a
+; leading /, then A-Z a-z 0-9 - . _ ~ and /, no // (a scheme-relative URL) and no /. (no . or ..
+; segment); nothing else, so no scheme, backslash, query, %-escape, space or CR/LF.
+(define path-char? (lambda (c)
+  (or (and (< 96 c) (< c 123)) (or (and (< 64 c) (< c 91)) (or (and (< 47 c) (< c 58))
+    (or (= c 45) (or (= c 46) (or (= c 95) (or (= c 126) (= c 47))))))))))
+(define path-chars? (lambda (s i) (if (= i (string-len s)) 1 (if (path-char? (s32 (string-ref s i))) (path-chars? s (+ i 1)) 0))))
+(define local-path? (lambda (s)
+  (and (has-prefix s "/")
+    (and (path-chars? s 0) (and (< (string-index s "//" 0) 0) (< (string-index s "/." 0) 0))))))
+(define AFTER-LOGIN (start-arg "after-login"))
 
 ; ── form decoding ───────────────────────────────────────────────────────────
 (define hexval (lambda (c)
@@ -191,7 +203,7 @@
           (if (string=? why "")
             (let (v (session))
               (if (string=? v "") (respond "500 Internal Server Error" html (form-page "The session could not be signed.") "")
-                (redirect "/" (cat (list "Set-Cookie: __Host-front=" v "; Path=/; Max-Age=" (num->str (* DAYS 86400))
+                (redirect AFTER-LOGIN (cat (list "Set-Cookie: __Host-front=" v "; Path=/; Max-Age=" (num->str (* DAYS 86400))
                   "; Secure; HttpOnly; SameSite=Strict\r\n")))))
             (begin (fail-count src t) (respond "401 Unauthorized" html (form-page why) ""))))))))))
 
@@ -256,4 +268,5 @@
   ((err x) (error (string-append "no session key " KEY ": " x))))
 
 (if (or (< DAYS 1) (< 30 DAYS)) (error "days is the cookie's life, 1 to 30")
-  (begin (set-interval "sweep" 1000) (tcp-listen (start-arg "listen"))))
+  (if (not (local-path? AFTER-LOGIN)) (error "after-login must be a path on this host: /, then A-Z a-z 0-9 - . _ ~ /, no // or /.")
+  (begin (set-interval "sweep" 1000) (tcp-listen (start-arg "listen")))))
