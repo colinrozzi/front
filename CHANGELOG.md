@@ -4,6 +4,9 @@
 
 - `/logout` also sends `Clear-Site-Data: "storage"`, so logging out clears what the site's pages
   keep in the browser (the tree's IndexedDB cache of the private field; experiment 0350, lux).
+- `/logout` logs out only on a POST from this site (`Sec-Fetch-Site: same-origin`, or `Origin`
+  matching the host), else 403, so another site can't log colin out (and wipe his cache) with a
+  link or an image; a GET is a page with a "Log out" button (lux).
 
 ## v0.1.0 (experiment 0348)
 
