@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `/logout` also sends `Clear-Site-Data: "storage"`, so logging out clears what the site's pages
+  keep in the browser (the tree's IndexedDB cache of the private field; experiment 0350, lux).
+
 ## v0.1.0 (experiment 0348)
 
 The first release: `front.wasm` (both modes) and `login.wasm`, each bundled against its manifest

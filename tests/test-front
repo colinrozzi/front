@@ -356,6 +356,7 @@ r = post("/personal/x", "a=1", f"Cookie: __Host-front={cookie}\r\nOrigin: https:
 check("a same-origin POST with the session is served", echo(r).get("method") == "POST", r[:120])
 r = get("/logout")
 check("logout clears the cookie", b"Set-Cookie: __Host-front=; Path=/; Max-Age=0" in r and b"Location: /login" in r, r[:200])
+check("logout clears the site's storage", b'Clear-Site-Data: "storage"' in r, r[:300])
 codes = [status(post("/login", f"password=wrong{i}&code=000000"))[:12] for i in range(5)]
 check("5 failures a minute from one source, then 429", "429" in status(post("/login", "password=right+password&code=000000")), codes)
 # straight to login.wisp's port, naming the source as the front would

@@ -8,7 +8,7 @@
 ;                     __Host-front=v1.<issued>.<expiry>.<nonce>.<sig>, sig = sign(key) over
 ;                     "front-session v1\n<host>\n<issued>\n<expiry>\n<nonce>"; the front verifies
 ;                     it with the key's public half
-;   GET|POST /logout  clears the cookie, 303 to /login
+;   GET|POST /logout  clears the cookie and the site's storage (Clear-Site-Data), 303 to /login
 ; At most 5 failed logins a minute per source and 30 from all sources together, counted before
 ; any check, then 429 (lux). The source is the front's X-Forwarded-For (it sets and overwrites it;
 ; nothing else reaches this port), as root keys sources: IPv4 per address, IPv4-mapped as IPv4,
@@ -115,6 +115,9 @@
 (define html "text/html; charset=utf-8")
 (define redirect (lambda (to extra) (respond "303 See Other" "text/plain; charset=utf-8" "" (cat (list "Location: " to "\r\n" extra)))))
 (define CLEAR "Set-Cookie: __Host-front=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict\r\n")
+; logging out also clears what the site's pages keep in the browser (IndexedDB, localStorage: the
+; tree's cache of the private field, experiment 0350; lux), so a shared device keeps nothing of it
+(define CLEAR-STORAGE "Clear-Site-Data: \"storage\"\r\n")
 
 ; ── failures ────────────────────────────────────────────────────────────────
 ; an address -> the source it counts as: IPv4 as itself, ::ffff:a.b.c.d as a.b.c.d, other IPv6 by
@@ -212,7 +215,7 @@
       (if (not (= (length rl) 3)) (respond "400 Bad Request" "text/plain; charset=utf-8" "bad request\n" "")
         (let (method (list-get rl 0))
           (let (path (list-get rl 1))
-            (if (string=? path "/logout") (redirect "/login" CLEAR)
+            (if (string=? path "/logout") (redirect "/login" (cat (list CLEAR CLEAR-STORAGE)))
               (if (not (string=? path "/login")) (respond "404 Not Found" "text/plain; charset=utf-8" "not found\n" "")
                 (if (string=? method "POST") (login-post (header-get lines 1 "x-forwarded-for") body)
                   (respond "200 OK" html (form-page "") "")))))))))))
