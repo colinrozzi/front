@@ -68,7 +68,8 @@ colin's login, its own package, so the public front holds no keys (lux). It list
   - the code with `totp-check` (the key handler: the TOTP secret never enters the actor), and it must be a step later than `<dir>/totp-last`, which is then stored durably, so a code works once;
   - on success: 303 to `/` with `__Host-front=v1.<issued>.<expiry>.<nonce>.<sig>`, signed by the key handler over `front-session v1\n<host>\n<issued>\n<expiry>\n<nonce>`.
 - **Cookie flags:** `__Host-`, Secure, HttpOnly, SameSite=Strict, `days` long (1-30).
-- **Rate limit:** at most 5 failures a minute per source (the front's `X-Forwarded-For`), counted before any check; then 429.
+- **Rate limit:** at most 5 failures a minute per source and 30 a minute from all sources together, counted before any check; then 429. The source is the front's `X-Forwarded-For`, which the front writes from the TCP peer after dropping the client's own: IPv4 per address, IPv6 per /64. At most 1024 sources are tracked; past that, new ones get 429 until entries expire.
+  - **The cost of the global limit, accepted (lux, host 0348):** anyone who sends 30 bad tries a minute, from 6 addresses, keeps `/login` answering 429 for everyone, colin included, for as long as they keep at it. For one user that is the right trade: brute force is worse than a lockout, and ssh remains the way in.
 - **/logout:** clears the cookie.
 - **At start:** makes the signing key if it doesn't exist (the key handler never replaces one) and writes its public half to `<dir>/session.pub`, the front's `session-key`, so a host reads it there rather than in the key directory.
 
