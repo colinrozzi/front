@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased (experiment 0349)
+
+- login.wisp takes `arg after-login` (required): where a successful login's 303 goes, e.g.
+  `/personal`, since `/` may be a public page. It must be a path on this host (a leading `/`, then
+  `A-Z a-z 0-9 - . _ ~ /`, no `//` or `/.`), so it can't become an open redirect; anything else
+  refuses the start. A host must add it to login's manifest when it moves to this release.
+
 ## v0.1.0 (experiment 0348)
 
 The first release: `front.wasm` (both modes) and `login.wasm`, each bundled against its manifest
