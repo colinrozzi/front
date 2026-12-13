@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (experiment 0349, 0350)
+## v0.1.1 (2026-12-12, experiment 0349, 0350)
 
 - login.wisp takes `arg after-login` (required): where a successful login's 303 goes, e.g.
   `/personal`, since `/` may be a public page. It must be a path on this host (a leading `/`, then
