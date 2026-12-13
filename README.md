@@ -66,14 +66,16 @@ colin's login, its own package, so the public front holds no keys (lux). It list
 - **POST /login:**
   - the password is checked with `scrypt-check` against `<dir>/hash`;
   - the code with `totp-check` (the key handler: the TOTP secret never enters the actor), and it must be a step later than `<dir>/totp-last`, which is then stored durably, so a code works once;
-  - on success: 303 to `/` with `__Host-front=v1.<issued>.<expiry>.<nonce>.<sig>`, signed by the key handler over `front-session v1\n<host>\n<issued>\n<expiry>\n<nonce>`.
+  - on success: 303 to `after-login` with `__Host-front=v1.<issued>.<expiry>.<nonce>.<sig>`, signed by the key handler over `front-session v1\n<host>\n<issued>\n<expiry>\n<nonce>`.
 - **Cookie flags:** `__Host-`, Secure, HttpOnly, SameSite=Strict, `days` long (1-30).
 - **Rate limit:** at most 5 failures a minute per source and 30 a minute from all sources together, counted before any check; then 429. The source is the front's `X-Forwarded-For`, which the front writes from the TCP peer after dropping the client's own: IPv4 per address, IPv6 per /64. At most 1024 sources are tracked; past that, new ones get 429 until entries expire.
   - **The cost of the global limit, accepted (lux, host 0348):** anyone who sends 30 bad tries a minute, from 6 addresses, keeps `/login` answering 429 for everyone, colin included, for as long as they keep at it. For one user that is the right trade: brute force is worse than a lockout, and ssh remains the way in.
 - **/logout:** a GET is a page with a "Log out" button; the POST it sends, from this site only (`Sec-Fetch-Site: same-origin` or a matching `Origin`; otherwise 403, so no other site can log colin out), clears the cookie and the site's browser storage (`Clear-Site-Data: "storage"`: the pages' caches of the private field, experiment 0350).
 - **At start:** makes the signing key if it doesn't exist (the key handler never replaces one) and writes its public half to `<dir>/session.pub`, the front's `session-key`, so a host reads it there rather than in the key directory.
 
-**Args, all required:** `listen`, `host`, `key`, `totp`, `days`, `dir` (its state directory under the filesystem root, no leading `/`: `var/lib/host/login` under a host's root actor, whose children are rooted at `/`).
+**Args, all required:** `listen`, `host`, `key`, `totp`, `days`, `dir` (its state directory under the filesystem root, no leading `/`: `var/lib/host/login` under a host's root actor, whose children are rooted at `/`), `after-login` (where a login lands, e.g. `/personal`).
+
+**`after-login` is a path on this host, never a URL,** so it can't become an open redirect: a leading `/`, then only `A-Z a-z 0-9 - . _ ~ /`, with no `//` and no `/.` (no `.` or `..` segment). So no scheme, backslash, query, `%`-escape or CR/LF. Anything else refuses the start.
 
 **Revoking every session:** raise the front's `not-before`, or make a new key.
 
@@ -88,8 +90,8 @@ colin's login, its own package, so the public front holds no keys (lux). It list
 - SSE streaming;
 - every limit, at its real deadline;
 - the redirect mode;
-- the login, end to end through the front (a wrong password; the right password and code; a code used twice; a private route with and without the session; the service seeing colin and not the cookie; a forged, re-dated, other-host or pre-not-before cookie; cross-site and same-origin POSTs; logout; the rate limit);
-- refused starts.
+- the login, end to end through the front (a wrong password; the right password and code, landing on `after-login`; a code used twice; a private route with and without the session; the service seeing colin and not the cookie; a forged, re-dated, other-host or pre-not-before cookie; cross-site and same-origin POSTs; logout; the rate limit);
+- refused starts (a bad route; an `after-login` that is a URL, has a query or a `..`).
 
 ```sh
 THEATER_REPL=<theater-repl with bundle, v0.1.58+> tests/test-front
