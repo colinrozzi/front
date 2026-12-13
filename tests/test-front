@@ -366,7 +366,14 @@ check("a cross-site POST with the session gets 403", status(post("/personal/x", 
 r = post("/personal/x", "a=1", f"Cookie: __Host-front={cookie}\r\nOrigin: https://front.test\r\n")
 check("a same-origin POST with the session is served", echo(r).get("method") == "POST", r[:120])
 r = get("/logout")
+check("GET /logout is a page with a button, and clears nothing", status(r).startswith("HTTP/1.1 200") and b"action=/logout" in r and b"Set-Cookie" not in r and b"Clear-Site-Data" not in r, r[:200])
+r = post("/logout", "", f"Cookie: __Host-front={cookie}\r\n")
+check("a cross-site POST /logout gets 403 and clears nothing", status(r).startswith("HTTP/1.1 403") and b"Set-Cookie" not in r and b"Clear-Site-Data" not in r, r[:200])
+r = post("/logout", "", f"Cookie: __Host-front={cookie}\r\nOrigin: https://front.test\r\n")
 check("logout clears the cookie", b"Set-Cookie: __Host-front=; Path=/; Max-Age=0" in r and b"Location: /login" in r, r[:200])
+check("logout clears the site's storage", b'Clear-Site-Data: "storage"' in r, r[:300])
+r = post("/logout", "", "Sec-Fetch-Site: same-origin\r\n")
+check("a POST /logout with Sec-Fetch-Site same-origin logs out", b"Location: /login" in r, r[:200])
 codes = [status(post("/login", f"password=wrong{i}&code=000000"))[:12] for i in range(5)]
 check("5 failures a minute from one source, then 429", "429" in status(post("/login", "password=right+password&code=000000")), codes)
 # straight to login.wisp's port, naming the source as the front would

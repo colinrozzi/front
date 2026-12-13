@@ -1,11 +1,16 @@
 # Changelog
 
-## Unreleased (experiment 0349)
+## Unreleased (experiment 0349, 0350)
 
 - login.wisp takes `arg after-login` (required): where a successful login's 303 goes, e.g.
   `/personal`, since `/` may be a public page. It must be a path on this host (a leading `/`, then
   `A-Z a-z 0-9 - . _ ~ /`, no `//` or `/.`), so it can't become an open redirect; anything else
   refuses the start. A host must add it to login's manifest when it moves to this release.
+- `/logout` also sends `Clear-Site-Data: "storage"`, so logging out clears what the site's pages
+  keep in the browser (the tree's IndexedDB cache of the private field; experiment 0350, lux).
+- `/logout` logs out only on a POST from this site (`Sec-Fetch-Site: same-origin`, or `Origin`
+  matching the host), else 403, so another site can't log colin out (and wipe his cache) with a
+  link or an image; a GET is a page with a "Log out" button (lux).
 
 ## v0.1.0 (experiment 0348)
 
