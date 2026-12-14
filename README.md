@@ -23,12 +23,22 @@ The longest matching prefix of the request's host wins, matching only at a `/`. 
 - the method, the path and query as sent, and the client's headers;
 - `Cookie` and `Authorization` only if the route names them.
 
+**From a service, only where its route names them:** `Set-Cookie` and `Clear-Site-Data` (the login's routes: `HOST /login PORT public Set-Cookie,Clear-Site-Data`, and the same for `/logout`). Every other route's service can't set, delete or plant a cookie, or clear the site's storage, on colin's origin, since its package may ship unreviewed (lux 89e9d43a). It can't forge `__Host-front` (signed), but without this it could delete it, or plant a cookie the login or a later service trusts. The route decides, never anything the service sends.
+
 **What never passes:**
 - hop-by-hop headers;
 - `Host`, which the front sets from the route;
 - `Forwarded`, `X-Forwarded-*`, `X-Real-IP` and `X-Front-*` from the client.
 
 The front sets `X-Forwarded-Proto: https`, `X-Forwarded-For` (the peer) and `X-Forwarded-Host` itself.
+
+**The front's Content-Security-Policy, on every response** (lux, experiment 0354): the pages behind the front share one origin, the one holding colin's session cookie, and their packages may ship on merge to main without a person reading them. So every response the front sends, proxied or its own (errors, redirects, 303 to /login), carries one fixed policy, and a service's own `Content-Security-Policy` and `Content-Security-Policy-Report-Only` headers never pass:
+
+```
+default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
+```
+
+It is the union of what the pages behind it set themselves at 2026-12-13 (field-view's, tree-view's and the login's, each `default-src 'none'`, no inline script or style): `img-src 'self'` is the tree's and `form-action 'self'` the login's. No page may load from another host, run inline script, or be framed. To read the policy off, the front reads each service's response head (at most 32 KiB, within the first-byte deadline), checks it as it checks a request's (a token name, no folding, no control byte; else 502), and rebuilds it: lines split on LF and sent on with CRLF, so a browser parses only the lines the front checked. The body is relayed as it arrives. A service that closes without a head gets 502. What a CSP can't stop: a page's own script navigating the browser away with what it read (no CSP restricts navigation), so a page behind the front is trusted with what its route serves.
 
 **HTTP:** HTTP/1.1, one request per connection both ways (`Connection: close`). The response is relayed as it arrives, so SSE streams. Request bodies take Content-Length only (chunked: 411), at most 1 MiB (413).
 
@@ -90,6 +100,8 @@ colin's login, its own package, so the public front holds no keys (lux). It list
 - SSE streaming;
 - every limit, at its real deadline;
 - the redirect mode;
+- Set-Cookie and Clear-Site-Data from a service only where its route names them (a public and a private route's are dropped; the login's pass);
+- the CSP: on proxied, error, redirect, login and SSE responses, once; a service's own CSP headers dropped, a bare-LF head rebuilt, a bad header name and a close without a head 502;
 - the login, end to end through the front (a wrong password; the right password and code, landing on `after-login`; a code used twice; a private route with and without the session; the service seeing colin and not the cookie; a forged, re-dated, other-host or pre-not-before cookie; cross-site and same-origin POSTs; logout; the rate limit);
 - refused starts (a bad route; an `after-login` that is a URL, has a query or a `..`).
 

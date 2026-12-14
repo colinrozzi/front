@@ -6,6 +6,10 @@
 #     X-Real-IP and Forwarded from the client never; the front's own X-Forwarded-* set
 #   - a POST body reaches the service; chunked bodies are refused (411); too large (413)
 #   - SSE streams: the first event arrives before the service has finished
+#   - the front's CSP on every response (proxied, its own errors, redirects, the login's), a
+#     service's own CSP and CSP-Report-Only dropped, a bare-LF head rebuilt, a bad header name 502,
+#     a service that closes without answering 502 (experiment 0354); Set-Cookie and Clear-Site-Data
+#     from a service only where its route names them (the login's; lux 89e9d43a)
 #   - limits: a silent client gets 408 in about HEAD-MS; a big head 431; a silent service 504
 #   - the redirect mode: 308 to https for a served host, 421 otherwise, plain HTTP
 #   - the redirect mode's ACME challenges: GET /.well-known/acme-challenge/<token> to the acme port,
@@ -59,6 +63,17 @@ class Echo(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b"data: second\n\n"); self.wfile.flush(); return
         if self.path.startswith("/slow"):
             time.sleep(60); return
+        # raw heads, as a bad build of a service might send them
+        raw = {"/csp": b"HTTP/1.1 200 OK\r\nContent-Security-Policy: default-src *\r\ncontent-security-policy: script-src 'unsafe-inline'\r\n"
+                       b"Content-Security-Policy-Report-Only: default-src *\r\nX-Kept: yes\r\nContent-Length: 2\r\n\r\nok",
+               "/barelf": b"HTTP/1.1 200 OK\r\nX-A: 1\nContent-Security-Policy: default-src *\r\nContent-Length: 2\r\n\r\nok",
+               "/badname": b"HTTP/1.1 200 OK\r\nContent-Security-Policy : default-src *\r\nContent-Length: 2\r\n\r\nok",
+               "/close": b"",
+               "/personal/setcookie": b"HTTP/1.1 200 OK\r\nSet-Cookie: __Host-front=; Path=/; Max-Age=0\r\nClear-Site-Data: \"storage\"\r\nContent-Length: 2\r\n\r\nok",
+               "/setcookie": b"HTTP/1.1 200 OK\r\nSet-Cookie: __Host-front=; Path=/; Max-Age=0\r\nset-cookie: trusted=1; Path=/\r\n"
+                             b"Clear-Site-Data: \"cookies\", \"storage\"\r\nX-Kept: yes\r\nContent-Length: 2\r\n\r\nok"}.get(self.path)
+        if raw is not None:
+            self.wfile.write(raw); self.wfile.flush(); self.close_connection = True; return
         n = int(self.headers.get("Content-Length") or 0)
         body = json.dumps({"path": self.path, "method": self.command,
                            "headers": {k.lower(): v for k, v in self.headers.items()},
@@ -160,7 +175,7 @@ ST=$(spawn login); case "$ST" in *"start ready"*) ;; *) echo "test-front: FAILED
 [ "$(cat "$T/root/login/session.pub" 2>/dev/null)" = "$SKEY" ] \
   || { echo "test-front: FAILED (login/session.pub is not the session key's public half)"; exit 1; }
 ROUTES=("front.test / $A public" "front.test /b $B public" "front.test /pass $A public Cookie,Authorization" "other.test / $B public" "front.test /full $FULL public"
-        "front.test /login $LG public" "front.test /logout $LG public" "front.test /personal $A private Cookie" "other.test /personal $A private")
+        "front.test /login $LG public Set-Cookie,Clear-Site-Data" "front.test /logout $LG public Set-Cookie,Clear-Site-Data" "front.test /personal $A private Cookie" "other.test /personal $A private")
 manifest front front "127.0.0.1:$F" 1 0 "${ROUTES[@]}"; ST=$(spawn front)
 case "$ST" in *"start ready"*) ;; *) echo "test-front: FAILED (the front did not start: $ST)"; exit 1;; esac
 manifest redir redirect "127.0.0.1:$R" 0 0 "${ROUTES[@]}"; ST=$(spawn redir)
@@ -256,6 +271,27 @@ check("SSE: the first event arrives before the service finishes", b"data: first"
 rest = read_all(s); s.close()
 check("SSE: the rest follows", b"data: second" in rest, rest[-80:])
 
+# the front's CSP: on every response, once, and never a service's own
+CSP = b"Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\n"
+def head(r): return r.split(b"\r\n\r\n", 1)[0] + b"\r\n"
+def csp_once(r): return head(r).lower().count(b"content-security-policy") == 1 and CSP in head(r)
+r = get("/hello"); check("CSP: a proxied response carries the front's policy, once", csp_once(r), head(r))
+r = get("/csp")
+check("CSP: a service's own CSP headers (any case) and CSP-Report-Only are dropped, the front's set", csp_once(r) and b"X-Kept: yes\r\n" in r and body(r) == b"ok", head(r))
+r = get("/barelf")
+check("CSP: a head with a bare LF is rebuilt, its CSP dropped", csp_once(r) and b"X-A: 1\r\n" in r and body(r) == b"ok", head(r))
+r = get("/badname"); check("CSP: a service's header name that isn't a token gets 502", status(r).startswith("HTTP/1.1 502") and csp_once(r), r[:200])
+r = get("/setcookie")
+check("a service whose route doesn't name Set-Cookie can't set or delete a cookie", b"set-cookie" not in head(r).lower() and b"X-Kept: yes" in r and body(r) == b"ok", head(r))
+check("nor clear the site's data (Clear-Site-Data dropped)", b"clear-site-data" not in head(r).lower() and body(r) == b"ok", head(r))
+r = get("/close"); check("a service that closes without answering gets 502", status(r).startswith("HTTP/1.1 502") and csp_once(r), r[:200])
+for name, r in [("an unknown host's 421", get("/", "nowhere.test")), ("a bad path's 400", get("/a/../b")),
+                ("a private route's 303 to /login", get("/personal/x")), ("the login's page", get("/login"))]:
+    check(f"CSP: the front's policy, once, on {name}", csp_once(r), head(r))
+s = conn(); s.sendall(b"GET /sse HTTP/1.1\r\nHost: front.test\r\n\r\n")
+r = read_all(s, until=b"data: first"); s.close()
+check("CSP: on an SSE stream too", csp_once(r), head(r))
+
 big = b"GET / HTTP/1.1\r\nHost: front.test\r\nX-Big: " + b"a" * 20000 + b"\r\n\r\n"
 check("a head over 16 KiB gets 431", status(req(big)).startswith("HTTP/1.1 431"))
 many = b"GET / HTTP/1.1\r\nHost: front.test\r\n" + b"".join(b"X-%d: 1\r\n" % i for i in range(120)) + b"\r\n"
@@ -317,6 +353,7 @@ def plain(raw):
     s = socket.create_connection(("127.0.0.1", redir), timeout=10); s.sendall(raw); r = read_all(s); s.close(); return r
 r = plain(b"GET /x?y=1 HTTP/1.1\r\nHost: front.test\r\n\r\n")
 check("redirect: 308 to https, same host and path", status(r).startswith("HTTP/1.1 308") and b"Location: https://front.test/x?y=1\r\n" in r, r[:200])
+check("CSP: the redirect's 308 carries the front's policy, once", csp_once(r), head(r))
 check("redirect: an unknown host gets 421, no Location", status(plain(b"GET / HTTP/1.1\r\nHost: evil.test\r\n\r\n")).startswith("HTTP/1.1 421"))
 check("redirect: nothing is proxied", b"path" not in plain(b"GET /hello HTTP/1.1\r\nHost: front.test\r\n\r\n"))
 # HTTP-01: a GET of /.well-known/acme-challenge/<token> for a served host goes to the acme port
@@ -353,6 +390,8 @@ r = get("/personal/x", extra=f"Cookie: theme=dark; __Host-front={cookie}\r\nX-Fr
 h = echo(r).get("headers", {})
 check("with the session, a private route is served as colin", h.get("x-front-user") == "colin", (status(r), h))
 check("the service never gets the session cookie, only the others", h.get("cookie") == "theme=dark", h.get("cookie"))
+r = get("/personal/setcookie", extra=f"Cookie: __Host-front={cookie}\r\n")
+check("a private route's service can't delete the session or clear storage either", status(r).startswith("HTTP/1.1 200") and b"set-cookie" not in head(r).lower() and b"clear-site-data" not in head(r).lower(), head(r))
 parts = cookie.split(".")
 forged = ".".join(parts[:4] + [("0" if parts[4][0] != "0" else "1") + parts[4][1:]]) if len(parts) == 5 else "x"
 check("a forged signature is refused", status(get("/personal/x", extra=f"Cookie: __Host-front={forged}\r\n")).startswith("HTTP/1.1 303"))

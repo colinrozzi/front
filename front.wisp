@@ -17,16 +17,22 @@
 ; is private), and a non-GET one must come from the same origin. Without a session, a GET gets
 ; 303 to /login, anything else 401. The service gets X-Front-User: colin and never the cookie. Cookie and Authorization reach a service only if its route names
 ; them; X-Forwarded-*, X-Real-IP, X-Front-* and Forwarded from the client never do, and the front
-; sets X-Forwarded-Proto, -For and -Host itself.
+; sets X-Forwarded-Proto, -For and -Host itself. From a service, Set-Cookie and Clear-Site-Data reach
+; the browser only if its route names them too (the login's routes), and its own CSP never does.
 ; HTTP/1.1, one request per connection both ways (Connection: close), the response relayed as it
 ; arrives (so SSE streams). Request bodies: Content-Length only, at most MAX-BODY. Every wait has a
 ; deadline, swept each second by on-tick; every buffer a cap.
+; Every response carries the front's own Content-Security-Policy (CSP), and a service's own CSP
+; headers never reach the browser (lux, experiment 0354: the pages behind it share colin's origin,
+; and their packages ship on merge). So the front reads each service's response head, checks it as
+; it checks a request's, and relays the rest as it arrives.
 (event-buffer 64)
 (tcp-set-write-timeout 10000)
 
 (define MAX-HEAD 16384)
 (define MAX-HEADERS 100)
 (define MAX-BODY 1048576)
+(define MAX-RESPONSE-HEAD 32768)  ; a service's status line and headers
 (define MAX-PER-SOURCE 16)    ; connections from one address (IPv6: one /64) at once
 ; connections from all sources at once (arg max-clients, 1 to 4096): each holds a second fd to its
 ; service, and theater's max_connections doesn't limit accepts, so the front counts them itself (lux)
@@ -36,6 +42,11 @@
 (define BODY-MS 30000u64)        ; the request body
 (define FIRST-BYTE-MS 30000u64)  ; the service's first response byte
 (define IDLE-MS 120000u64)       ; between response chunks (SSE sends a comment every 25 s)
+; the one policy, for every page behind the front: each service's own was no wider than this
+; (field-view's, tree-view's, login's at 2026-12-13); form-action 'self' is the login's, img-src
+; 'self' the tree's
+(define CSP "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+(define CSP-LINE (string-append "Content-Security-Policy: " CSP "\r\n"))
 
 ; ── text helpers ────────────────────────────────────────────────────────────
 (define not (lambda (b) (if b 0 1)))
@@ -124,19 +135,20 @@
 ; ── responses ───────────────────────────────────────────────────────────────
 (define respond (lambda (status body extra)
   (cat (list "HTTP/1.1 " status "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: "
-    (num->str (string-len body)) "\r\nCache-Control: no-store\r\nConnection: close\r\n" extra "\r\n" body))))
+    (num->str (string-len body)) "\r\nCache-Control: no-store\r\n" CSP-LINE "Connection: close\r\n" extra "\r\n" body))))
 ; a fixed answer, never echoing the request, then close
 (define fail (lambda (cid status body) (begin (tcp-send cid (respond status body "")) (drop cid) status)))
 
 ; ── connections ─────────────────────────────────────────────────────────────
-; client -> (vector phase buf deadline upstream body-left source); phase 0 the head, 1 the body, 2
-; waiting for the service's first byte, 3 relaying the response
+; client -> (vector phase buf deadline upstream body-left source response-head route-headers);
+; phase 0 the head, 1 the body, 2 waiting for the service's response head (gathered in
+; response-head), 3 relaying the rest; route-headers the headers its route names
 (define CL (hash-map))
 ; upstream -> its client
 (define UP (hash-map))
 (define known? (lambda (cid) (match (map-get CL cid) ((some v) 1) ((none) 0))))
 ; a known client's state (callers check known? first)
-(define st (lambda (cid) (match (map-get CL cid) ((some v) v) ((none) (vector 0 "" 0u64 "" 0 "")))))
+(define st (lambda (cid) (match (map-get CL cid) ((some v) v) ((none) (vector 0 "" 0u64 "" 0 "" "" (list))))))
 ; source -> its open connections
 (define SRC (hash-map))
 (define src-count (lambda (k) (match (map-get SRC k) ((some n) n) ((none) 0))))
@@ -356,6 +368,7 @@
                                   (vector-set! s 1 "")
                                   (vector-set! s 2 (+ (now) (if (< 0 left) BODY-MS FIRST-BYTE-MS)))
                                   (vector-set! s 3 u)
+                                  (vector-set! s 7 (vector-ref route 3))
                                   (vector-set! s 4 left)))
                               "forwarded"))))))))))))))
 
@@ -392,7 +405,7 @@
           (map-set! SRC k (+ (src-count k) 1))
           (vector-set! CLIENTS 0 (+ (vector-ref CLIENTS 0) 1))
           (tcp-set-active cid "active")
-          (map-set! CL cid (vector 0 "" (+ (now) HEAD-MS) "" 0 k))
+          (map-set! CL cid (vector 0 "" (+ (now) HEAD-MS) "" 0 k "" (list)))
           "connected")
         (begin
           (tcp-send cid (respond "503 Service Unavailable"
@@ -400,28 +413,68 @@
           (tcp-close cid)
           (if (< (src-count k) MAX-PER-SOURCE) "refused: too many in all" "refused: too many from one source")))))))
 
+; ── the service's response ──────────────────────────────────────────────────
+(define strip-cr (lambda (l) (if (and (< 0 (string-len l)) (= (s32 (string-ref l (- (string-len l) 1))) 13)) (substring l 0 (- (string-len l) 1)) l)))
+; what never reaches the browser from a service: its own CSP; and Set-Cookie and Clear-Site-Data
+; unless its route names them (the login's), so a service that ships unreviewed can't plant or
+; delete cookies, or clear the site's storage, on colin's origin (lux 89e9d43a)
+(define dropped-response? (lambda (l named-headers)
+  (let (name (substring l 0 (string-index l b-colon 0)))
+    (or (ci=? name "content-security-policy") (or (ci=? name "content-security-policy-report-only")
+      (and (or (ci=? name "set-cookie") (ci=? name "clear-site-data")) (not (named named-headers name))))))))
+(define keep-response (lambda (ls named-headers acc)
+  (if (null? ls) acc
+    (keep-response (cdr ls) named-headers
+      (if (dropped-response? (car ls) named-headers) acc (list-push acc (string-append (car ls) "\r\n")))))))
+; a service's head (no blank line) as the front sends it on: its lines split on LF, each checked as a
+; request's are (a token name, no folding, no control byte), its CSP headers dropped and the front's
+; added; "" if it isn't a head the front will pass. Rebuilt, so a browser parses only these lines
+(define rewrite-head (lambda (head named-headers)
+  (let (lines (map-list strip-cr (split-from head (string-ref "\n" 0) 0 (list)) (list)))
+    (if (or (null? lines) (or (not (has-prefix (car lines) "HTTP/1.")) (not (clean? (car lines))))) ""
+      (if (not (string=? (header-problem lines 1) "")) ""
+        (cat (list (car lines) "\r\n" (cat (keep-response (cdr lines) named-headers (list))) CSP-LINE "\r\n")))))))
+(define relay (lambda (client s data)
+  (match (tcp-send client data)
+    ((err x) (drop client))
+    ((ok x) (begin (vector-set! s 0 3) (vector-set! s 2 (+ (now) IDLE-MS)) "relayed")))))
+; the service's bytes before its head is whole: gathered (within MAX-RESPONSE-HEAD and the
+; first-byte deadline), then the rebuilt head and whatever came after it
+(define response-head (lambda (client s buf)
+  (let (j (string-index buf "\r\n\r\n"))
+    (if (< j 0)
+      (if (< MAX-RESPONSE-HEAD (string-len buf)) (fail client "502 Bad Gateway" "the service's response head is too large\n")
+        (begin (vector-set! s 6 buf) "response head"))
+      (if (< MAX-RESPONSE-HEAD j) (fail client "502 Bad Gateway" "the service's response head is too large\n")
+        (let (head (rewrite-head (substring buf 0 j) (vector-ref s 7)))
+          (if (string=? head "") (fail client "502 Bad Gateway" "the service's response head is malformed\n")
+            (begin (vector-set! s 6 "") (relay client s (string-append head (substring buf (+ j 4) (string-len buf))))))))))))
+
 (define on-data (lambda (e)
   (let (cid (car e))
   (let (data (car (cdr e)))
     (match (map-get UP cid)
       ((some client)
-        ; the service's bytes, relayed as they come
-        (match (tcp-send client data)
-          ((err x) (drop client))
-          ((ok x)
-            (begin
-              (if (known? client)
-                (let (s (st client)) (begin (vector-set! s 0 3) (vector-set! s 2 (+ (now) IDLE-MS))))
-                0)
-              "relayed"))))
+        (if (not (known? client)) "dropped"
+          (let (s (st client))
+            (if (= (vector-ref s 0) 3) (relay client s data)
+              (response-head client s (string-append (vector-ref s 6) (bytes->string data)))))))
       ((none)
         (if (known? cid) (client-data cid (st cid) data) "dropped")))))))
 
 (define on-close (lambda (e)
   (let (cid (car e))
     (match (map-get UP cid)
-      ; the service closed: the response is whole
-      ((some client) (begin (map-delete! UP cid) (if (known? client) (vector-set! (st client) 3 "") 0) (drop client)))
+      ; the service closed: the response is whole, or never began (502)
+      ((some client)
+        (begin
+          (map-delete! UP cid)
+          (if (known? client)
+            (let (s (st client))
+              (begin
+                (vector-set! s 3 "")
+                (if (< (vector-ref s 0) 3) (fail client "502 Bad Gateway" "the service closed without a response\n") (drop client))))
+            (drop client))))
       ((none) (drop cid))))))
 
 ; past a deadline: 408 while the request is still arriving, 504 while waiting for the service's
