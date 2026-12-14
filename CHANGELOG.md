@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.1.2 (2026-12-14, experiment 0354, #9)
+
+For services that ship on merge (host's deployer, experiment 0354), whose packages may run unreviewed
+on colin's origin (lux 0cd973e5, 89e9d43a):
+
+- One strict `Content-Security-Policy` on every response the front sends, proxied or its own (errors,
+  redirects, SSE): `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self';
+  img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`. A service's own
+  `Content-Security-Policy` and `-Report-Only` are dropped, in any case.
+- A service's response head is read in full (at most 32 KiB), checked as a request head is, and
+  rebuilt with CRLF; a malformed head, or a service that closes before one, is a 502.
+- `Set-Cookie` and `Clear-Site-Data` from a service pass only on a route that names them in its
+  HEADERS list. **A host must add them to the login's routes when it moves to this release**
+  (`HOST /login PORT public Set-Cookie,Clear-Site-Data`, and the same for `/logout`), or the login
+  can't set its cookie.
+
 ## v0.1.1 (2026-12-12, experiment 0349, 0350)
 
 - login.wisp takes `arg after-login` (required): where a successful login's 303 goes, e.g.
