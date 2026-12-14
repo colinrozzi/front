@@ -8,7 +8,8 @@
 #   - SSE streams: the first event arrives before the service has finished
 #   - the front's CSP on every response (proxied, its own errors, redirects, the login's), a
 #     service's own CSP and CSP-Report-Only dropped, a bare-LF head rebuilt, a bad header name 502,
-#     a service that closes without answering 502 (experiment 0354)
+#     a service that closes without answering 502 (experiment 0354); Set-Cookie and Clear-Site-Data
+#     from a service only where its route names them (the login's; lux 89e9d43a)
 #   - limits: a silent client gets 408 in about HEAD-MS; a big head 431; a silent service 504
 #   - the redirect mode: 308 to https for a served host, 421 otherwise, plain HTTP
 #   - the redirect mode's ACME challenges: GET /.well-known/acme-challenge/<token> to the acme port,
@@ -67,7 +68,10 @@ class Echo(http.server.BaseHTTPRequestHandler):
                        b"Content-Security-Policy-Report-Only: default-src *\r\nX-Kept: yes\r\nContent-Length: 2\r\n\r\nok",
                "/barelf": b"HTTP/1.1 200 OK\r\nX-A: 1\nContent-Security-Policy: default-src *\r\nContent-Length: 2\r\n\r\nok",
                "/badname": b"HTTP/1.1 200 OK\r\nContent-Security-Policy : default-src *\r\nContent-Length: 2\r\n\r\nok",
-               "/close": b""}.get(self.path)
+               "/close": b"",
+               "/personal/setcookie": b"HTTP/1.1 200 OK\r\nSet-Cookie: __Host-front=; Path=/; Max-Age=0\r\nClear-Site-Data: \"storage\"\r\nContent-Length: 2\r\n\r\nok",
+               "/setcookie": b"HTTP/1.1 200 OK\r\nSet-Cookie: __Host-front=; Path=/; Max-Age=0\r\nset-cookie: trusted=1; Path=/\r\n"
+                             b"Clear-Site-Data: \"cookies\", \"storage\"\r\nX-Kept: yes\r\nContent-Length: 2\r\n\r\nok"}.get(self.path)
         if raw is not None:
             self.wfile.write(raw); self.wfile.flush(); self.close_connection = True; return
         n = int(self.headers.get("Content-Length") or 0)
@@ -171,7 +175,7 @@ ST=$(spawn login); case "$ST" in *"start ready"*) ;; *) echo "test-front: FAILED
 [ "$(cat "$T/root/login/session.pub" 2>/dev/null)" = "$SKEY" ] \
   || { echo "test-front: FAILED (login/session.pub is not the session key's public half)"; exit 1; }
 ROUTES=("front.test / $A public" "front.test /b $B public" "front.test /pass $A public Cookie,Authorization" "other.test / $B public" "front.test /full $FULL public"
-        "front.test /login $LG public" "front.test /logout $LG public" "front.test /personal $A private Cookie" "other.test /personal $A private")
+        "front.test /login $LG public Set-Cookie,Clear-Site-Data" "front.test /logout $LG public Set-Cookie,Clear-Site-Data" "front.test /personal $A private Cookie" "other.test /personal $A private")
 manifest front front "127.0.0.1:$F" 1 0 "${ROUTES[@]}"; ST=$(spawn front)
 case "$ST" in *"start ready"*) ;; *) echo "test-front: FAILED (the front did not start: $ST)"; exit 1;; esac
 manifest redir redirect "127.0.0.1:$R" 0 0 "${ROUTES[@]}"; ST=$(spawn redir)
@@ -277,6 +281,9 @@ check("CSP: a service's own CSP headers (any case) and CSP-Report-Only are dropp
 r = get("/barelf")
 check("CSP: a head with a bare LF is rebuilt, its CSP dropped", csp_once(r) and b"X-A: 1\r\n" in r and body(r) == b"ok", head(r))
 r = get("/badname"); check("CSP: a service's header name that isn't a token gets 502", status(r).startswith("HTTP/1.1 502") and csp_once(r), r[:200])
+r = get("/setcookie")
+check("a service whose route doesn't name Set-Cookie can't set or delete a cookie", b"set-cookie" not in head(r).lower() and b"X-Kept: yes" in r and body(r) == b"ok", head(r))
+check("nor clear the site's data (Clear-Site-Data dropped)", b"clear-site-data" not in head(r).lower() and body(r) == b"ok", head(r))
 r = get("/close"); check("a service that closes without answering gets 502", status(r).startswith("HTTP/1.1 502") and csp_once(r), r[:200])
 for name, r in [("an unknown host's 421", get("/", "nowhere.test")), ("a bad path's 400", get("/a/../b")),
                 ("a private route's 303 to /login", get("/personal/x")), ("the login's page", get("/login"))]:
@@ -383,6 +390,8 @@ r = get("/personal/x", extra=f"Cookie: theme=dark; __Host-front={cookie}\r\nX-Fr
 h = echo(r).get("headers", {})
 check("with the session, a private route is served as colin", h.get("x-front-user") == "colin", (status(r), h))
 check("the service never gets the session cookie, only the others", h.get("cookie") == "theme=dark", h.get("cookie"))
+r = get("/personal/setcookie", extra=f"Cookie: __Host-front={cookie}\r\n")
+check("a private route's service can't delete the session or clear storage either", status(r).startswith("HTTP/1.1 200") and b"set-cookie" not in head(r).lower() and b"clear-site-data" not in head(r).lower(), head(r))
 parts = cookie.split(".")
 forged = ".".join(parts[:4] + [("0" if parts[4][0] != "0" else "1") + parts[4][1:]]) if len(parts) == 5 else "x"
 check("a forged signature is refused", status(get("/personal/x", extra=f"Cookie: __Host-front={forged}\r\n")).startswith("HTTP/1.1 303"))

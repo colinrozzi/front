@@ -23,6 +23,8 @@ The longest matching prefix of the request's host wins, matching only at a `/`. 
 - the method, the path and query as sent, and the client's headers;
 - `Cookie` and `Authorization` only if the route names them.
 
+**From a service, only where its route names them:** `Set-Cookie` and `Clear-Site-Data` (the login's routes: `HOST /login PORT public Set-Cookie,Clear-Site-Data`, and the same for `/logout`). Every other route's service can't set, delete or plant a cookie, or clear the site's storage, on colin's origin, since its package may ship unreviewed (lux 89e9d43a). It can't forge `__Host-front` (signed), but without this it could delete it, or plant a cookie the login or a later service trusts. The route decides, never anything the service sends.
+
 **What never passes:**
 - hop-by-hop headers;
 - `Host`, which the front sets from the route;
@@ -98,6 +100,7 @@ colin's login, its own package, so the public front holds no keys (lux). It list
 - SSE streaming;
 - every limit, at its real deadline;
 - the redirect mode;
+- Set-Cookie and Clear-Site-Data from a service only where its route names them (a public and a private route's are dropped; the login's pass);
 - the CSP: on proxied, error, redirect, login and SSE responses, once; a service's own CSP headers dropped, a bare-LF head rebuilt, a bad header name and a close without a head 502;
 - the login, end to end through the front (a wrong password; the right password and code, landing on `after-login`; a code used twice; a private route with and without the session; the service seeing colin and not the cookie; a forged, re-dated, other-host or pre-not-before cookie; cross-site and same-origin POSTs; logout; the rate limit);
 - refused starts (a bad route; an `after-login` that is a URL, has a query or a `..`).
